@@ -1,5 +1,4 @@
 .env
 /__pycache__/
 *.pyc
-/tests/
-test_selector.py
+.pytest_tmp_logs.pkl

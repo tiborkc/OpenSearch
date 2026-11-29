@@ -1,10 +1,19 @@
 import json
 import os
 from datetime import datetime, time, timedelta, timezone
+import re
 
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
+
+import subprocess
+import sys
+from test_selector import (
+    TEST_CATALOG,
+    detect_call_context,
+    select_applicable_tests,
+)
 
 from log_analyzer import (
     extract_rest_calls,
@@ -102,6 +111,223 @@ def _refresh_time_window_to_now(ref_utc: datetime | None = None) -> tuple[dateti
     return start_utc, end_utc
 
 
+def _build_filled_details(row: pd.Series) -> dict:
+    details = {}
+    for col_name, val in row.items():
+        if col_name == "_source":
+            continue
+        if val is None or (not isinstance(val, (dict, list)) and pd.isna(val)):
+            continue
+        val_str = str(val).strip()
+        if val_str in ("", "None", "nan", "{}", "[]", '{"string":""}', '{"string": ""}'):
+            continue
+        parsed_val = val
+        if isinstance(val, str) and (val.startswith("{") or val.startswith("[")):
+            try:
+                parsed_val = json.loads(val)
+            except Exception:
+                pass
+        details[col_name] = parsed_val
+    return details
+
+
+def _infer_target_service(path: str, m2m_target: str = "") -> str:
+    if m2m_target and m2m_target not in ("UNKNOWN", "None", "nan"):
+        return m2m_target
+    if not path:
+        return "Ismeretlen célrendszer"
+    parts = [p for p in path.strip("/").split("/") if p]
+    if len(parts) >= 2 and parts[0] == "lwi":
+        return f"{parts[1]} ({path})"
+    return path
+
+
+def _pretty_payload_text(raw_items: list[str]) -> str:
+    if not raw_items:
+        return "Nincs elérhető payload."
+    cleaned_blocks = []
+    for item in raw_items:
+        lines = item.split("\n")
+        body = "\n".join(lines[1:]).strip() if len(lines) > 1 else item.strip()
+        try:
+            parsed = json.loads(body)
+            cleaned_blocks.append(json.dumps(
+                parsed, indent=2, ensure_ascii=False))
+        except Exception:
+            cleaned_blocks.append(body)
+    return "\n\n---\n\n".join(cleaned_blocks)
+
+
+def _extract_row_correlation_id(row: pd.Series) -> str:
+    for col in ("log.correlationId", "log.params.x-correlation-id", "correlationId", "correlation_id"):
+        if col in row.index:
+            val = row.get(col)
+            if val is not None and not (not isinstance(val, (dict, list)) and pd.isna(val)):
+                s = str(val).strip()
+                if s and s not in ("None", "nan", "NaT"):
+                    return s
+    return ""
+
+
+def _collect_unique_correlation_ids(df_source: pd.DataFrame) -> set[str]:
+    found: set[str] = set()
+    if df_source is None or df_source.empty:
+        return found
+    for col in ("log.correlationId", "log.params.x-correlation-id", "correlationId", "correlation_id"):
+        if col in df_source.columns:
+            vals = df_source[col].dropna().astype(str).str.strip()
+            found.update(v for v in vals if v and v not in (
+                "None", "nan", "NaT"))
+    return found
+
+
+def _dedup_log_df(df_source: pd.DataFrame) -> pd.DataFrame:
+    if df_source is None or df_source.empty:
+        return df_source
+    if "_id" in df_source.columns:
+        return df_source.drop_duplicates(subset=["_id"], keep="first").reset_index(drop=True)
+    dedup_cols = [c for c in (
+        "@timestamp", "request_id", "actor", "log.msg") if c in df_source.columns]
+    if dedup_cols:
+        return df_source.drop_duplicates(subset=dedup_cols, keep="first").reset_index(drop=True)
+    return df_source.reset_index(drop=True)
+
+
+def _clean_sender_text(raw_who: str) -> str:
+    text = (raw_who or "").strip()
+    if not text:
+        return "Ismeretlen küldő"
+    # Pl.: "POST /lwi/... — common-service" -> "common-service"
+    if " — " in text:
+        return text.rsplit(" — ", 1)[-1].strip()
+    return text
+
+
+def _clean_receiver_text(raw_what: str, path_hint: str = "") -> str:
+    if path_hint and path_hint.strip():
+        return path_hint.strip()
+    text = (raw_what or "").strip()
+    if not text:
+        return "Ismeretlen cél"
+    # Az első "/" jeltől a "|" jelig (vagy ha nincs "|", a következő szóközig)
+    slash_idx = text.find("/")
+    if slash_idx != -1:
+        sub = text[slash_idx:]
+        pipe_idx = sub.find("|")
+        if pipe_idx != -1:
+            sub = sub[:pipe_idx]
+        return sub.strip().split()[0] if sub.strip() else "Ismeretlen cél"
+    return text
+
+
+def _extract_ticket_candidates(df_source: pd.DataFrame, tenant_name: str, fallback_corr_id: str) -> list[dict]:
+    """Összegyűjti a hibás eseteket és REST párokat strukturált formában az 5. fülhöz."""
+    candidates: list[dict] = []
+    if df_source is None or df_source.empty:
+        return candidates
+
+    errors = find_error_cases(df_source)
+    for idx, case in enumerate(errors, start=1):
+        sender = _clean_sender_text(case.who)
+        target = _clean_receiver_text(case.what)
+        req_text = _pretty_payload_text(case.request_summary)
+        resp_text = _pretty_payload_text(case.response_summary)
+
+        corr_id = fallback_corr_id
+        req_id = ""
+        path = ""
+        method = ""
+        status = ""
+        func_name = ""
+
+        if case.raw_sources:
+            first_src = case.raw_sources[0] if isinstance(
+                case.raw_sources, list) else case.raw_sources
+            if isinstance(first_src, dict):
+                corr_id = (
+                    first_src.get("log.correlationId")
+                    or first_src.get("log.params.x-correlation-id")
+                    or corr_id
+                )
+                req_id = first_src.get("request_id") or first_src.get(
+                    "log.requestId") or ""
+                path = first_src.get("path") or ""
+                method = first_src.get("method") or ""
+                status = str(first_src.get("status") or "")
+                func_name = first_src.get("log.params.x-function-name") or ""
+                if path:
+                    target = _clean_receiver_text(case.what, path)
+
+        candidates.append({
+            "label": f"[{tenant_name}] #{idx} | {case.timestamp} | {sender} -> {case.what[:70]}",
+            "tenant": tenant_name,
+            "timestamp": str(case.timestamp),
+            "sender": sender,
+            "receiver": target,
+            "method": method,
+            "path": path,
+            "status": status,
+            "function_name": func_name,
+            "summary": case.what,
+            "request_body": req_text,
+            "response_body": resp_text,
+            "correlation_id": str(corr_id or fallback_corr_id),
+            "request_id": str(req_id),
+        })
+
+    # Ha nincs klasszikus error_case, de van 4xx/5xx státuszú REST hívás, azt is felajánljuk
+    if not candidates and "status" in df_source.columns:
+        status_series = pd.to_numeric(df_source["status"], errors="coerce")
+        err_rows = df_source[status_series >= 400]
+        for idx, (_, row) in enumerate(err_rows.iterrows(), start=1):
+            paired = find_rest_call_pair(df_source, row.name)
+            req_row = paired["request"] if paired else row
+            resp_row = paired["response"] if paired else row
+
+            actor = str(resp_row.get("actor")
+                        or req_row.get("actor") or "Ismeretlen")
+            self_m2m = str(req_row.get("log.params.x-self-m2m-user-id") or "")
+            target_m2m = str(req_row.get("log.params.x-m2m-user-id") or "")
+            path = str(req_row.get("path") or resp_row.get("path") or "")
+            method = str(req_row.get("method") or resp_row.get("method") or "")
+            status = str(resp_row.get("status") or "")
+            func_name = str(req_row.get("log.params.x-function-name") or "")
+            corr_id = str(
+                resp_row.get("log.correlationId")
+                or req_row.get("log.correlationId")
+                or fallback_corr_id
+            )
+            req_id = str(resp_row.get("request_id")
+                         or req_row.get("request_id") or "")
+
+            sender = f"{actor} ({self_m2m})" if self_m2m and self_m2m != actor else actor
+            receiver = _infer_target_service(path, target_m2m)
+
+            req_payload = req_row.get("payload") or req_row.get(
+                "log.communicationPayload.payload.string") or ""
+            resp_payload = resp_row.get("payload") or resp_row.get(
+                "log.communicationPayload.payload.string") or resp_row.get("log.msg") or ""
+
+            candidates.append({
+                "label": f"[{tenant_name}] HTTP {status} | {resp_row.get('@timestamp', '')} | {sender} -> {method} {path}",
+                "tenant": tenant_name,
+                "timestamp": str(resp_row.get("@timestamp", "")),
+                "sender": sender,
+                "receiver": receiver,
+                "method": method,
+                "path": path,
+                "status": status,
+                "function_name": func_name,
+                "summary": f"HTTP {status} hiba ({method} {path})",
+                "request_body": _pretty_payload_text([str(req_payload)]) if str(req_payload).strip() else "Nincs request payload.",
+                "response_body": _pretty_payload_text([str(resp_payload)]) if str(resp_payload).strip() else "Nincs response payload.",
+                "correlation_id": corr_id,
+                "request_id": req_id,
+            })
+
+    return candidates
+
+
 # SESSION STATE INICIALIZÁLÁS
 now_init = _now_utc_sec()
 _env_cookie = os.getenv("OS_SECURITY_COOKIE", "").strip()
@@ -128,6 +354,9 @@ _defaults: dict = {
     "last_selected_env": None,
     "url_state_restored": False,
     "session_cookie_value": _env_cookie,
+    "multi_tenant_logs": {},
+    "multi_tenant_errors": {},
+    "multi_tenant_corr_id": "",
 }
 
 for _k, _v in _defaults.items():
@@ -136,6 +365,125 @@ for _k, _v in _defaults.items():
 
 if "cookie_input_widget" not in st.session_state or not st.session_state["cookie_input_widget"]:
     st.session_state["cookie_input_widget"] = st.session_state["session_cookie_value"]
+
+
+def render_pytest_report(stdout: str, stderr: str, returncode: int) -> None:
+    """Tesztenkénti lenyíló listás, füles riport a pytest kimenetéből."""
+    full_output = "\n".join(p for p in (stdout, stderr) if p).strip()
+
+    test_results = re.findall(
+        r"^([\w./\\-]+::[\w\[\]-]+)\s+(PASSED|FAILED|ERROR|SKIPPED)",
+        full_output,
+        flags=re.MULTILINE,
+    )
+
+    passed_cnt = sum(1 for _, s in test_results if s == "PASSED")
+    failed_cnt = sum(1 for _, s in test_results if s in ("FAILED", "ERROR"))
+    skipped_cnt = sum(1 for _, s in test_results if s == "SKIPPED")
+    total_cnt = len(test_results)
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Összes teszt", total_cnt)
+    m2.metric("Sikeres", passed_cnt)
+    m3.metric("Sikertelen", failed_cnt)
+    m4.metric("Kihagyva", skipped_cnt)
+
+    if not test_results:
+        st.error(
+            f"A tesztfutás nem tudott elindulni vagy megszakadt (exit code: {returncode}).")
+        with st.expander("Nyers konzol kimenet", expanded=True):
+            st.code(full_output or "Nincs konzol kimenet.", language="text")
+        return
+
+    raw_blocks = _extract_test_blocks(full_output)
+
+    for node_id, status in test_results:
+        short_name = node_id.split("::")[-1]
+        raw_block = raw_blocks.get(short_name) or raw_blocks.get(
+            short_name.split("[")[0], "")
+
+        if status == "PASSED":
+            icon = "✅"
+            status_label = "Sikeres"
+            is_expanded = False
+        elif status == "SKIPPED":
+            icon = "⏭️"
+            status_label = "Kihagyva"
+            is_expanded = False
+        else:
+            icon = "❌"
+            status_label = "Sikertelen"
+            is_expanded = True
+
+        with st.expander(f"{icon} {short_name} — {status_label}", expanded=is_expanded):
+            tab_summary, tab_raw = st.tabs(
+                ["Eltérések / Részletek", "Nyers kimenet"])
+
+            with tab_summary:
+                if status == "PASSED":
+                    st.success("Minden ellenőrzés sikeresen lefutott.")
+                elif status == "SKIPPED":
+                    st.info("A teszt ki lett hagyva.")
+                else:
+                    lines = _format_failure_lines(raw_block)
+                    if lines:
+                        st.markdown("\n".join(lines))
+                    else:
+                        st.warning(
+                            "Nem sikerült strukturált hibaüzenetet kinyerni, nézd meg a Nyers kimenet fület.")
+
+            with tab_raw:
+                st.code(raw_block or full_output, language="text")
+
+
+def _extract_test_blocks(full_output: str) -> dict[str, str]:
+    """Kivágja a pytest FAILURES / ERRORS szekcióból az egyes tesztekhez tartozó nyers blokkokat."""
+    blocks: dict[str, str] = {}
+    parts = re.split(r"^_{5,}\s+(.+?)\s+_{5,}$",
+                     full_output, flags=re.MULTILINE)
+    if len(parts) < 3:
+        return blocks
+
+    for i in range(1, len(parts) - 1, 2):
+        header_name = parts[i].strip()
+        body = parts[i + 1]
+        body = re.split(r"^={5,}\s+.+?\s+={5,}$", body,
+                        maxsplit=1, flags=re.MULTILINE)[0].strip()
+        blocks[header_name] = body
+
+    return blocks
+
+
+def _format_failure_lines(raw_block: str) -> list[str]:
+    """Kiszedi és olvashatóvá formázza az 'E   ...' hiba-sorokat egy teszt blokkjából."""
+    formatted: list[str] = []
+    for line in raw_block.splitlines():
+        if not line.startswith("E   "):
+            continue
+        clean = line[4:].strip()
+        clean = re.split(r"(?:\\n|\n)\s*-\s*where\b",
+                         clean, maxsplit=1)[0].strip()
+        if clean.startswith("assert "):
+            continue
+        if clean.startswith("Failed:") or clean.startswith("AssertionError:"):
+            clean = clean.split(":", 1)[1].strip()
+            if not clean:
+                continue
+
+        item = clean.lstrip("- ").strip()
+        if re.match(r"^.+?\(\d+\s*db\):$", item):
+            continue
+
+        m = re.match(r"^(.+?)\s+várt:\s*(.+?),\s*kapott:\s*(.+)$", item)
+        if m:
+            field_name, expected_val, actual_val = m.groups()
+            formatted.append(
+                f"- **`{field_name.strip()}`** — várt: `{expected_val.strip()}` | kapott: `{actual_val.strip()}`"
+            )
+        else:
+            formatted.append(f"- {item}")
+
+    return formatted
 
 
 # URL ÁLLAPOT VISSZAÁLLÍTÁS
@@ -228,6 +576,8 @@ with st.sidebar:
         st.session_state["selected_tenant_val"] = ""
         st.session_state["selected_index_val"] = ""
         st.session_state["logs_df"] = None
+        st.session_state["multi_tenant_logs"] = {}
+        st.session_state["multi_tenant_errors"] = {}
         st.session_state["last_queried_range"] = None
         st.session_state["last_selected_env"] = chosen_env
         st.query_params["env"] = chosen_env
@@ -538,6 +888,12 @@ if run_btn or restore_search:
                     tenant=_tenant,
                 )
                 st.session_state["logs_df"] = df_result
+                # Ha új correlation_id-ra kérdeztünk le, töröljük a régi multi-tenant cache-t
+                if st.session_state.get("multi_tenant_corr_id") != _corr_id:
+                    st.session_state["multi_tenant_logs"] = {}
+                    st.session_state["multi_tenant_errors"] = {}
+                    st.session_state["multi_tenant_corr_id"] = _corr_id
+
                 st.session_state["last_queried_range"] = (
                     _start_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
                     _end_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -564,7 +920,7 @@ if run_btn or restore_search:
             st.error(f"Lekérdezési hiba: {exc}")
 
 
-# EREDMÉNYEK 
+# EREDMÉNYEK
 
 df = st.session_state["logs_df"]
 queried_range = st.session_state.get("last_queried_range")
@@ -589,18 +945,27 @@ st.markdown(
 )
 
 if df is not None:
-    if df.empty:
+    if df.empty and not st.session_state.get("multi_tenant_logs"):
         st.warning("Nincs találat a megadott ID-ra az adott idősávban.")
-    else:
-        error_cases = find_error_cases(df)
-        calls = extract_rest_calls(df)
 
-        tab1, tab2 = st.tabs(
-            ["1. Hibák és metrikák", "2. Összes hívás"])
+    error_cases = find_error_cases(df) if not df.empty else []
+    calls = extract_rest_calls(df) if not df.empty else []
 
-        # TAB 1: HIBAKERESŐ & METRIKÁK
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        "1. Hibák és metrikák",
+        "2. Összes hívás",
+        "3. Tesztek",
+        "4. Aktív tenantok és logjaik",
+        "5. Hibaleírás generálás",
+    ])
 
-        with tab1:
+    # TAB 1: HIBAKERESŐ & METRIKÁK
+
+    with tab1:
+        if df.empty:
+            st.info(
+                "A kiválasztott tenantban nincs találat erre az ID-ra. Próbáld meg a 4. fülön az összes aktív tenantot!")
+        else:
             m1, m2, m3 = st.columns(3)
             m1.metric("Összes log", len(df))
             m2.metric("REST hívás", len(calls))
@@ -632,9 +997,12 @@ if df is not None:
                             with st.expander("Nyers OpenSearch _source"):
                                 st.json(case.raw_sources)
 
-        # TAB 2: LISTA NÉZET
+    # TAB 2: LISTA NÉZET
 
-        with tab2:
+    with tab2:
+        if df.empty:
+            st.info("Nincs megjeleníthető logsor a kiválasztott tenantban.")
+        else:
             full_df = df.copy()
             for col_name in full_df.columns:
                 full_df[col_name] = full_df[col_name].fillna("").astype(str)
@@ -745,26 +1113,6 @@ if df is not None:
                     st.markdown("---")
                     st.markdown("### Kijelölt sor részletei")
 
-                    def build_filled_details(row):
-                        details = {}
-                        for col_name, val in row.items():
-                            if col_name == "_source":
-                                continue
-                            if val is None or (not isinstance(val, (dict, list)) and pd.isna(val)):
-                                continue
-                            val_str = str(val).strip()
-                            if val_str in ("", "None", "nan", "{}", "[]",
-                                           '{"string":""}', '{"string": ""}'):
-                                continue
-                            parsed_val = val
-                            if isinstance(val, str) and (val.startswith("{") or val.startswith("[")):
-                                try:
-                                    parsed_val = json.loads(val)
-                                except Exception:
-                                    pass
-                            details[col_name] = parsed_val
-                        return details
-
                     paired = find_rest_call_pair(df, raw_row.name)
                     if paired:
                         req_row = paired["request"]
@@ -772,20 +1120,24 @@ if df is not None:
                         col_req, col_resp = st.columns(2)
                         with col_req:
                             st.markdown("#### Küldött REQUEST")
-                            st.caption(f"{req_row.get('@timestamp', '')} | {req_row.get('method', '')} {req_row.get('path', '')}")
-                            st.json(build_filled_details(req_row))
+                            st.caption(
+                                f"{req_row.get('@timestamp', '')} | {req_row.get('method', '')} {req_row.get('path', '')}")
+                            st.json(_build_filled_details(req_row))
                         with col_resp:
                             st.markdown("#### Kapott RESPONSE")
-                            st.caption(f"{resp_row.get('@timestamp', '')} | HTTP {resp_row.get('status', '')}")
-                            st.json(build_filled_details(resp_row))
+                            st.caption(
+                                f"{resp_row.get('@timestamp', '')} | HTTP {resp_row.get('status', '')}")
+                            st.json(_build_filled_details(resp_row))
                     else:
-                        st.caption("Ehhez a sorhoz nem található párosítható REST Request/Response. A klasszikus részletező nézet látható.")
+                        st.caption(
+                            "Ehhez a sorhoz nem található párosítható REST Request/Response. A klasszikus részletező nézet látható.")
                         main_details = {}
                         other_details = {}
                         for col_name, val in raw_row.items():
                             if col_name == "_source":
                                 continue
-                            details_val = build_filled_details(pd.Series({col_name: val}))
+                            details_val = _build_filled_details(
+                                pd.Series({col_name: val}))
                             if details_val:
                                 if col_name in active_cols:
                                     main_details[col_name] = details_val[col_name]
@@ -798,13 +1150,16 @@ if df is not None:
                             if main_details:
                                 st.json(main_details)
                             else:
-                                st.caption("Nincs kitöltött érték az aktív oszlopokban.")
+                                st.caption(
+                                    "Nincs kitöltött érték az aktív oszlopokban.")
                         with det_col2:
-                            st.markdown("**Minden egyéb kitöltött háttér adat**")
+                            st.markdown(
+                                "**Minden egyéb kitöltött háttér adat**")
                             if other_details:
                                 st.json(other_details)
                             else:
-                                st.caption("Nincs egyéb kitöltött háttér adat.")
+                                st.caption(
+                                    "Nincs egyéb kitöltött háttér adat.")
 
             except TypeError:
                 st.dataframe(
@@ -817,3 +1172,563 @@ if df is not None:
                 )
                 st.info(
                     "Sor részletek megtekintéséhez frissítsd a Streamlit-et ≥ 1.35 verzióra.")
+
+    # TAB 3: Tesztek
+
+    with tab3:
+        active_tenant = st.session_state.get("selected_tenant_val", "")
+        active_index = st.session_state.get("selected_index_val", "")
+
+        ctx = detect_call_context(
+            df,
+            tenant=active_tenant,
+            index_pattern=active_index,
+        )
+        applicable_tests, skipped_tests = select_applicable_tests(
+            TEST_CATALOG, ctx)
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Tenant", ctx.tenant or "-")
+        c2.metric("Szegmens", ctx.segment)
+        c3.metric("Detektált actorok", len(ctx.actors))
+        c4.metric("Detektált path-ok", len(ctx.paths))
+
+        with st.expander("Kinyert hívási kontextus (debug)", expanded=False):
+            st.write("**Index pattern:**", f"`{ctx.index_pattern}`")
+            st.write("**Actorok:**", sorted(ctx.actors)
+                     if ctx.actors else "Nincs")
+            st.write("**Path-ok:**", sorted(ctx.paths)
+                     if ctx.paths else "Nincs")
+
+        st.divider()
+
+        if not applicable_tests:
+            st.info(
+                "A jelenlegi logokhoz nem illeszkedik automatikus API teszt a katalógusból.")
+        else:
+            st.subheader("Futtatható tesztek")
+            test_options = {
+                f"{t.title} ({t.test_id})": t for t in applicable_tests}
+            selected_labels = st.multiselect(
+                "Válaszd ki a futtatandó teszteket:",
+                options=list(test_options.keys()),
+                default=list(test_options.keys()),
+                key="tab3_selected_tests",
+            )
+
+            if st.button(
+                "Kiválasztott tesztek futtatása",
+                type="primary",
+                disabled=not selected_labels,
+                key="tab3_run_tests_btn",
+            ):
+                current_corr_id = (
+                    st.session_state.get("correlation_id_val", "")
+                    or st.query_params.get("id", "")
+                ).strip()
+                current_cookie = (
+                    st.session_state.get("session_cookie_value", "")
+                    or os.getenv("OS_SECURITY_COOKIE", "")
+                ).strip()
+
+                run_env = os.environ.copy()
+                if current_corr_id:
+                    run_env["TEST_CORR_ID"] = current_corr_id
+                if current_cookie:
+                    run_env["OS_SECURITY_COOKIE"] = current_cookie
+                if base_url:
+                    run_env["OS_DASHBOARDS_URL"] = base_url
+                if active_index:
+                    run_env["OS_INDEX_PATTERN"] = active_index
+                if active_tenant:
+                    run_env["TEST_TENANT"] = active_tenant
+
+                logs_pkl_path = os.path.abspath(".pytest_tmp_logs.pkl")
+                if df is not None and not df.empty:
+                    df.to_pickle(logs_pkl_path)
+                    run_env["TEST_LOGS_PKL"] = logs_pkl_path
+
+                test_ids = [
+                    test_options[lbl].test_id for lbl in selected_labels]
+                cmd = [sys.executable, "-m", "pytest", "-v", *test_ids]
+                with st.spinner("Pytest futtatása..."):
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        env=run_env,
+                    )
+
+                render_pytest_report(proc.stdout, proc.stderr, proc.returncode)
+
+        if skipped_tests:
+            with st.expander(f"Kiszűrt tesztek ({len(skipped_tests)} db)", expanded=False):
+                for spec, reason in skipped_tests:
+                    st.markdown(
+                        f"- **{spec.title}** (`{spec.test_id}`): {reason}")
+
+# TAB 4: AKTÍV TENANTOK ÉS LOGJAIK
+
+    with tab4:
+        active_tenants_list = sorted(
+            k for k, v in st.session_state.get("tenants_dict", {}).items() if v
+        )
+        current_corr = (
+            st.session_state.get("correlation_id_val", "")
+            or st.query_params.get("id", "")
+        ).strip()
+        current_index = st.session_state.get("selected_index_val", "").strip()
+
+        st.markdown(
+            "Keresés az **összes aktív tenanton**"
+        )
+
+        if not active_tenants_list:
+            st.warning(
+                "Nincs betöltött aktív tenant. Nyomj a bal oldali 'Frissítés' gombra.")
+        else:
+            col_t4_1, col_t4_2 = st.columns([4, 2])
+            with col_t4_1:
+                chosen_multi_tenants = st.multiselect(
+                    "Vizsgálandó aktív tenantok:",
+                    options=active_tenants_list,
+                    default=active_tenants_list,
+                    key="tab4_selected_tenants",
+                )
+            with col_t4_2:
+                st.write("")
+                st.write("")
+                scan_tenants_btn = st.button(
+                    "Összes kijelölt tenant lekérdezése",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=not (
+                        chosen_multi_tenants and current_corr and current_index),
+                    key="tab4_scan_btn",
+                )
+
+            if scan_tenants_btn:
+                s_utc = datetime.combine(
+                    st.session_state["start_date_val"],
+                    st.session_state["start_time_val"],
+                    tzinfo=timezone.utc,
+                ).replace(microsecond=0)
+                e_utc = datetime.combine(
+                    st.session_state["end_date_val"],
+                    st.session_state["end_time_val"],
+                    tzinfo=timezone.utc,
+                ).replace(microsecond=0)
+
+                multi_logs: dict[str, pd.DataFrame] = {}
+                multi_errors: dict[str, str] = {}
+                tenant_index_cache: dict[str, str] = {}
+                progress_bar = st.progress(
+                    0, text="1/2: Keresés az aktív tenantokon...")
+
+                # 1. LÉPÉS: Lekérdezés a megadott ID-ra
+                for idx_t, t_name in enumerate(chosen_multi_tenants):
+                    progress_bar.progress(
+                        (idx_t + 1) / len(chosen_multi_tenants),
+                        text=f"1/2 Lekérdezés ({current_corr}): {t_name} ({idx_t + 1}/{len(chosen_multi_tenants)})...",
+                    )
+                    if t_name == st.session_state.get("selected_tenant_val") and df is not None:
+                        multi_logs[t_name] = df.copy()
+                        tenant_index_cache[t_name] = current_index
+                        continue
+
+                    try:
+                        t_indexes = fetch_index_patterns(
+                            active_cookie, base_url, tenant=t_name)
+                        t_index = current_index if current_index in t_indexes else (
+                            t_indexes[0] if t_indexes else current_index
+                        )
+                        tenant_index_cache[t_name] = t_index
+                        t_df = fetch_logs_from_dashboards(
+                            correlation_id=current_corr,
+                            start_utc=s_utc,
+                            end_utc=e_utc,
+                            session_cookie=active_cookie,
+                            base_url=base_url,
+                            index_pattern=t_index,
+                            size=int(st.session_state["size_limit_val"]),
+                            tenant=t_name,
+                        )
+                        multi_logs[t_name] = t_df
+                    except Exception as exc:
+                        multi_errors[t_name] = str(exc)
+
+                # 2. LÉPÉS: Kinyert correlationId-k teljes láncának lekérdezése
+                discovered_corr_ids: set[str] = set()
+                for t_df in multi_logs.values():
+                    discovered_corr_ids.update(
+                        _collect_unique_correlation_ids(t_df))
+
+                extra_corr_ids = sorted(
+                    cid for cid in discovered_corr_ids if cid != current_corr)
+
+                if extra_corr_ids:
+                    total_steps = len(extra_corr_ids) * \
+                        len(chosen_multi_tenants)
+                    step_cnt = 0
+                    for extra_cid in extra_corr_ids:
+                        for t_name in chosen_multi_tenants:
+                            step_cnt += 1
+                            progress_bar.progress(
+                                step_cnt / total_steps,
+                                text=f"2/2 Teljes lánc ({extra_cid}): {t_name} ({step_cnt}/{total_steps})...",
+                            )
+                            if t_name in multi_errors:
+                                continue
+                            try:
+                                t_index = tenant_index_cache.get(
+                                    t_name, current_index)
+                                extra_df = fetch_logs_from_dashboards(
+                                    correlation_id=extra_cid,
+                                    start_utc=s_utc,
+                                    end_utc=e_utc,
+                                    session_cookie=active_cookie,
+                                    base_url=base_url,
+                                    index_pattern=t_index,
+                                    size=int(
+                                        st.session_state["size_limit_val"]),
+                                    tenant=t_name,
+                                )
+                                if extra_df is not None and not extra_df.empty:
+                                    existing_df = multi_logs.get(t_name)
+                                    if existing_df is not None and not existing_df.empty:
+                                        merged_t_df = pd.concat(
+                                            [existing_df, extra_df], ignore_index=True)
+                                    else:
+                                        merged_t_df = extra_df
+                                    multi_logs[t_name] = _dedup_log_df(
+                                        merged_t_df)
+                            except Exception as exc:
+                                multi_errors[f"{t_name} ({extra_cid})"] = str(
+                                    exc)
+
+                progress_bar.empty()
+                st.session_state["multi_tenant_logs"] = multi_logs
+                st.session_state["multi_tenant_errors"] = multi_errors
+                st.session_state["multi_tenant_corr_id"] = current_corr
+
+            stored_multi_logs: dict[str, pd.DataFrame] = st.session_state.get(
+                "multi_tenant_logs", {})
+            stored_multi_errors: dict[str, str] = st.session_state.get(
+                "multi_tenant_errors", {})
+
+            if stored_multi_errors:
+                with st.expander(f"Lekérdezési hibák ({len(stored_multi_errors)} tenant)", expanded=False):
+                    for err_t, err_msg in stored_multi_errors.items():
+                        st.markdown(f"- **`{err_t}`**: {err_msg}")
+
+            if stored_multi_logs:
+                summary_rows = []
+                combined_frames = []
+
+                for t_name, t_df in stored_multi_logs.items():
+                    hit_count = len(t_df) if t_df is not None else 0
+                    t_err_count = len(find_error_cases(
+                        t_df)) if hit_count > 0 else 0
+                    t_call_count = len(extract_rest_calls(
+                        t_df)) if hit_count > 0 else 0
+                    summary_rows.append({
+                        "Tenant": t_name,
+                        "Találatok (db)": hit_count,
+                        "REST hívások": t_call_count,
+                        "Hibák": t_err_count,
+                        "Státusz": "Van találat" if hit_count > 0 else "Üres",
+                    })
+                    if hit_count > 0:
+                        tmp_df = t_df.copy()
+                        tmp_df["tenant"] = t_name
+                        tmp_df["correlation_id"] = tmp_df.apply(
+                            _extract_row_correlation_id, axis=1)
+                        combined_frames.append(tmp_df)
+
+                summary_df = pd.DataFrame(summary_rows).sort_values(
+                    by=["Találatok (db)", "Tenant"], ascending=[False, True]
+                )
+
+                tenants_with_hits = [r["Tenant"]
+                                     for r in summary_rows if r["Találatok (db)"] > 0]
+                total_multi_rows = sum(r["Találatok (db)"]
+                                       for r in summary_rows)
+                total_multi_errors = sum(r["Hibák"] for r in summary_rows)
+
+                mt1, mt2, mt3 = st.columns(3)
+                mt1.metric("Érintett tenantok",
+                           f"{len(tenants_with_hits)} / {len(summary_rows)}")
+                mt2.metric("Összesített logsor", total_multi_rows)
+                mt3.metric("Összesített hibák", total_multi_errors)
+
+                st.dataframe(summary_df, use_container_width=True,
+                             hide_index=True)
+
+                if combined_frames:
+                    merged_df = pd.concat(combined_frames, ignore_index=True)
+                    if "@timestamp" in merged_df.columns:
+                        merged_df = merged_df.sort_values(
+                            by="@timestamp", ascending=True).reset_index(drop=True)
+
+                    st.divider()
+                    st.subheader(
+                        "Összefésült időrendi logok")
+
+                    f_col1, f_col2 = st.columns([3, 5])
+                    with f_col1:
+                        filter_tenants = st.multiselect(
+                            "Szűrés tenantra:",
+                            options=tenants_with_hits,
+                            default=tenants_with_hits,
+                            key="tab4_filter_tenants",
+                        )
+                    with f_col2:
+                        t4_search = st.text_input(
+                            "Keresés az egyesített logokban:",
+                            key="tab4_search",
+                            placeholder="Pl. path, hibaüzenet, actor, correlationId...",
+                        ).strip()
+
+                    display_merged = merged_df.copy()
+                    for col_n in display_merged.columns:
+                        display_merged[col_n] = display_merged[col_n].fillna(
+                            "").astype(str)
+
+                    if filter_tenants:
+                        display_merged = display_merged[display_merged["tenant"].isin(
+                            filter_tenants)]
+
+                    if t4_search:
+                        mask = display_merged.apply(
+                            lambda row: row.str.contains(
+                                t4_search, case=False, na=False).any(),
+                            axis=1,
+                        )
+                        display_merged = display_merged[mask]
+
+                    preferred_cols = [
+                        c for c in ["@timestamp", "tenant", "correlation_id", "actor", "status", "method", "path", "log.msg"]
+                        if c in display_merged.columns
+                    ]
+                    if not preferred_cols:
+                        preferred_cols = list(display_merged.columns[:7])
+
+                    try:
+                        t4_selection = st.dataframe(
+                            display_merged,
+                            use_container_width=True,
+                            hide_index=True,
+                            column_order=preferred_cols,
+                            height=550,
+                            on_select="rerun",
+                            selection_mode="single-row",
+                            key="tab4_merged_df",
+                        )
+
+                        t4_selected_rows = (
+                            t4_selection.selection.rows
+                            if t4_selection and t4_selection.selection
+                            else []
+                        )
+                        if t4_selected_rows:
+                            row_pos = t4_selected_rows[0]
+                            raw_row = display_merged.iloc[row_pos]
+                            row_tenant = str(raw_row.get("tenant", "")).strip()
+                            orig_idx = raw_row.name
+
+                            st.markdown("---")
+                            st.markdown(
+                                f"### Kijelölt sor részletei (`{row_tenant}`)")
+
+                            paired = None
+                            tenant_orig_df = stored_multi_logs.get(row_tenant)
+                            if tenant_orig_df is not None and not tenant_orig_df.empty:
+                                match_mask = pd.Series(
+                                    True, index=tenant_orig_df.index)
+                                for check_col in ("_id", "request_id", "@timestamp", "log.msg"):
+                                    if check_col in tenant_orig_df.columns and check_col in raw_row:
+                                        match_mask = match_mask & (
+                                            tenant_orig_df[check_col].fillna("").astype(
+                                                str) == str(raw_row[check_col])
+                                        )
+                                matched_indices = tenant_orig_df.index[match_mask].tolist(
+                                )
+                                lookup_idx = matched_indices[0] if matched_indices else orig_idx
+                                paired = find_rest_call_pair(
+                                    tenant_orig_df, lookup_idx)
+
+                            if not paired:
+                                paired = find_rest_call_pair(
+                                    merged_df, orig_idx)
+
+                            if paired:
+                                req_row = paired["request"]
+                                resp_row = paired["response"]
+                                col_req, col_resp = st.columns(2)
+                                with col_req:
+                                    st.markdown("#### Küldött REQUEST")
+                                    st.caption(
+                                        f"{req_row.get('@timestamp', '')} | {req_row.get('method', '')} {req_row.get('path', '')}"
+                                    )
+                                    st.json(_build_filled_details(req_row))
+                                with col_resp:
+                                    st.markdown("#### Kapott RESPONSE")
+                                    st.caption(
+                                        f"{resp_row.get('@timestamp', '')} | HTTP {resp_row.get('status', '')}"
+                                    )
+                                    st.json(_build_filled_details(resp_row))
+                            else:
+                                st.caption(
+                                    "Ehhez a sorhoz nem található párosítható REST Request/Response. A sor kitöltött mezői láthatók."
+                                )
+                                st.json(_build_filled_details(raw_row))
+
+                    except TypeError:
+                        st.dataframe(
+                            display_merged,
+                            use_container_width=True,
+                            hide_index=True,
+                            column_order=preferred_cols,
+                            height=550,
+                        )
+                        st.info(
+                            "Sor részletek megtekintéséhez frissítsd a Streamlit-et ≥ 1.35 verzióra.")
+            else:
+                st.info(
+                    "Kattints az 'Összes kijelölt tenant lekérdezése' gombra az átnyúló folyamatok feltérképezéséhez.")
+
+# TAB 5: HIBALEÍRÁS GENERÁLÁS
+
+    with tab5:
+        st.subheader("Hibajegy leírás")
+        st.caption(
+            "Összegyűjti a talált hibákat (a kiválasztott és a 4. fülön betöltött aktív tenantokból is), "
+            "és strukturált, másolható hibaleírást készít."
+        )
+
+        corr_fallback = (
+            st.session_state.get("correlation_id_val", "")
+            or st.query_params.get("id", "")
+        ).strip()
+
+        all_candidates: list[dict] = []
+        primary_tenant_name = st.session_state.get(
+            "selected_tenant_val") or "kiválasztott"
+        multi_map: dict[str, pd.DataFrame] = st.session_state.get(
+            "multi_tenant_logs", {})
+
+        primary_source_df = multi_map.get(primary_tenant_name)
+        if primary_source_df is None or len(primary_source_df) < (len(df) if df is not None else 0):
+            primary_source_df = df
+
+        if primary_source_df is not None and not primary_source_df.empty:
+            all_candidates.extend(
+                _extract_ticket_candidates(
+                    primary_source_df, primary_tenant_name, corr_fallback)
+            )
+
+        for t_name, t_df in multi_map.items():
+            if t_name == primary_tenant_name:
+                continue
+            if t_df is not None and not t_df.empty:
+                all_candidates.extend(_extract_ticket_candidates(
+                    t_df, t_name, corr_fallback))
+
+        if not all_candidates:
+            st.info(
+                "Nem találtam automatikusan kiemelhető hibát (vagy 4xx/5xx választ) a betöltött logokban. "
+                "Ha mégis szeretnél leírást készíteni, alább kézzel is kitöltheted a mezőket."
+            )
+            selected_candidate = {
+                "label": "__manual__",
+                "tenant": primary_tenant_name,
+                "timestamp": queried_range[0] if queried_range else "",
+                "sender": "",
+                "receiver": "",
+                "method": "",
+                "path": "",
+                "status": "",
+                "function_name": "",
+                "summary": "",
+                "request_body": "",
+                "response_body": "",
+                "correlation_id": corr_fallback,
+                "request_id": "",
+            }
+        else:
+            candidate_map = {c["label"]: c for c in all_candidates}
+            chosen_label = st.selectbox(
+                "Válaszd ki a hibás esetet:",
+                options=list(candidate_map.keys()),
+                key="tab5_chosen_candidate",
+            )
+            selected_candidate = candidate_map[chosen_label]
+
+        active_candidate_key = selected_candidate.get("label", "__manual__")
+        if st.session_state.get("tab5_loaded_candidate_key") != active_candidate_key:
+            st.session_state["tab5_loaded_candidate_key"] = active_candidate_key
+            st.session_state["t5_corr_input"] = selected_candidate["correlation_id"]
+            st.session_state["t5_sender_input"] = selected_candidate["sender"]
+            st.session_state["t5_receiver_input"] = selected_candidate["receiver"]
+            st.session_state["t5_env_input"] = f"{chosen_env} / {selected_candidate['tenant']}"
+            st.session_state["t5_ts_input"] = selected_candidate["timestamp"]
+            st.session_state["t5_sum_input"] = selected_candidate["summary"]
+            st.session_state["t5_req_input"] = selected_candidate["request_body"]
+            st.session_state["t5_resp_input"] = selected_candidate["response_body"]
+
+        col_f1, col_f2 = st.columns(2)
+        with col_f1:
+            t5_corr_id = st.text_input("Correlation ID", key="t5_corr_input")
+            t5_sender = st.text_input(
+                "forrás rendszer / actor", key="t5_sender_input")
+            t5_receiver = st.text_input(
+                "cél rendszer / végpont", key="t5_receiver_input")
+        with col_f2:
+            t5_env_tenant = st.text_input(
+                "Környezet / Tenant", key="t5_env_input")
+            t5_timestamp = st.text_input("Időpont", key="t5_ts_input")
+            t5_summary = st.text_input(
+                "Rövid hibaösszefoglaló", key="t5_sum_input")
+
+        col_p1, col_p2 = st.columns(2)
+        with col_p1:
+            t5_req = st.text_area("Request",
+                                  height=240, key="t5_req_input")
+        with col_p2:
+            t5_resp = st.text_area(
+                "Response / Hiba", height=240, key="t5_resp_input")
+
+        st.divider()
+        st.markdown("### Generált hibaleírás")
+
+        lines: list[str] = [
+            "Hibaleírás",
+            "",
+            f"- **Környezet / Tenant:** {t5_env_tenant}",
+            f"- **Időpont:** {t5_timestamp}",
+            f"- **ID:** `{t5_corr_id}`",
+        ]
+        if selected_candidate.get("request_id"):
+            lines.append(
+                f"- **Request ID:** `{selected_candidate['request_id']}`")
+        lines.extend([
+            f"- **Küldő:** `{t5_sender}`",
+            f"- **Fogadó:** `{t5_receiver}`",
+        ])
+        if selected_candidate.get("function_name"):
+            lines.append(
+                f"- **Funkció (`x-function-name`):** `{selected_candidate['function_name']}`")
+        if selected_candidate.get("status"):
+            lines.append(
+                f"- **HTTP státusz:** `{selected_candidate['status']}`")
+
+        lines.extend([
+            "",
+            "Request",
+            t5_req.strip(),
+            "",
+            "Response",
+            t5_resp.strip(),
+        ])
+
+        st.code("\n".join(lines).strip(), language="markdown")
