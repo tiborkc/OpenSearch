@@ -18,13 +18,23 @@ from auth_playwright import refresh_security_cookie_silently
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 REST_PATTERN = re.compile(
-    r"(?P<dir>-->|<--)\s+(?P<kind>[A-Z_]+)\s+REST\s+(?P<status>\d{3})?\s*(?P<method>GET|POST|PUT|PATCH|DELETE)\s+(?P<path>\S+)"
+    r"(?P<dir>-->|<--)\s+(?P<kind>[A-Z_]+)\s+REST\s+(?P<status>\d{3})?\s*"
+    r"(?P<method>GET|POST|PUT|PATCH|DELETE)\s+(?P<path>\S+)"
 )
 
 ERROR_WORD_PATTERN = re.compile(
     r"\b(error|exception|fail|failed|timeout|invalid|unauthorized|forbidden)\b",
     re.IGNORECASE,
 )
+
+# ── Üres / zajos sorok kiszűréséhez ─────────────────────────────────────────
+_NOISE_MSG_PATTERN = re.compile(
+    r"^\s*(\{\}|\[\]|null|undefined|—+|-+|\.+)\s*$",
+    re.IGNORECASE,
+)
+
+# Ezeket az actor-neveket figyelmen kívül hagyjuk a deduplikációnál
+_SYSTEM_ACTORS = frozenset({"", "unknown", "none", "null"})
 
 
 @dataclass
@@ -38,6 +48,8 @@ class ErrorCase:
     context_logs: list[str] = field(default_factory=list)
     raw_sources: list[dict[str, Any]] = field(default_factory=list)
 
+
+# ── Segédfüggvények ──────────────────────────────────────────────────────────
 
 def _format_utc_ms(dt: datetime) -> str:
     utc_dt = dt.astimezone(timezone.utc)
@@ -141,6 +153,8 @@ def parse_timestamp(ts_val: Any) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+# ── HTTP réteg ───────────────────────────────────────────────────────────────
+
 def _request_with_auto_reauth(
     method: str,
     url: str,
@@ -165,7 +179,10 @@ def _request_with_auto_reauth(
         try:
             st.session_state["session_cookie_value"] = new_cookie
             st.session_state["cookie_just_refreshed"] = True
-            st.toast("Auth key automatikusan frissült, tenantok frissítése...", icon="🔑")
+            st.toast(
+                "Auth key automatikusan frissült, tenantok frissítése...",
+                icon="🔑",
+            )
         except Exception:
             pass
 
@@ -174,6 +191,8 @@ def _request_with_auto_reauth(
 
     return resp
 
+
+# ── Tenant / index API-k ─────────────────────────────────────────────────────
 
 def fetch_tenants(session_cookie: str, base_url: str) -> dict[str, bool]:
     root_url = base_url.rstrip("/")
@@ -265,6 +284,8 @@ def fetch_index_patterns(
     return fallback_list
 
 
+# ── Log lekérdezés ───────────────────────────────────────────────────────────
+
 def fetch_logs_from_dashboards(
     correlation_id: str,
     start_utc: datetime,
@@ -295,12 +316,14 @@ def fetch_logs_from_dashboards(
         "securitytenant": tenant or "global",
     }
 
+    safe_size = max(1, min(int(size), 5000))
+
     payload = {
         "params": {
             "index": idx,
             "body": {
                 "sort": [{"@timestamp": {"order": "desc", "unmapped_type": "boolean"}}],
-                "size": size,
+                "size": safe_size,
                 "stored_fields": ["*"],
                 "_source": {"excludes": []},
                 "query": {
@@ -349,11 +372,18 @@ def fetch_logs_from_dashboards(
     hits = raw_resp.get("hits", {}).get("hits", [])
 
     rows: list[dict[str, Any]] = []
-    sources: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()          # _id alapú deduplikáció már itt
 
     for h in hits:
+        doc_id = h.get("_id", "")
+        if doc_id and doc_id in seen_ids:
+            continue
+        if doc_id:
+            seen_ids.add(doc_id)
+
         src = h.get("_source", {})
-        sources.append(src)
+        if not isinstance(src, dict):
+            src = {}
 
         ts_raw = get_nested(src, "time") or get_nested(src, "@timestamp") or ""
         msg = (
@@ -362,90 +392,104 @@ def fetch_logs_from_dashboards(
             or get_nested(src, "msg")
             or str(src)
         )
+
+        # Zajos / üres sorok kiszűrése már a lekérdezés szintjén
+        msg_str = str(msg).strip()
+        if not msg_str or _NOISE_MSG_PATTERN.match(msg_str):
+            continue
+
         payload_str = _extract_payload(src)
-        actor = _extract_actor(src)
-        req_id = _extract_request_id(src)
-        
+        actor       = _extract_actor(src)
+        req_id      = _extract_request_id(src)
+        corr_val    = (
+            get_nested(src, "log.correlationId")
+            or get_nested(src, "log.params.x-correlation-id")
+            or get_nested(src, "correlationId")
+            or ""
+        )
+
         rows.append(
             {
-                "@timestamp": ts_raw,
-                "log.msg": msg,
-                "payload": payload_str,
-                "actor": actor,
-                "request_id": req_id,
-                "_source": src,
-                "_id": h.get("_id"),
-                "_index": h.get("_index"),
-                "_score": h.get("_score"),
-                "_type": h.get("_type"),
+                "@timestamp":       ts_raw,
+                "log.msg":          msg_str,
+                "payload":          payload_str,
+                "actor":            actor,
+                "request_id":       req_id,
+                "log.correlationId": str(corr_val).strip() if corr_val else "",
+                "_source":          src,
+                "_id":              doc_id,
+                "_index":           h.get("_index"),
+                "_score":           h.get("_score"),
+                "_type":            h.get("_type"),
             }
         )
 
     base_df = pd.DataFrame(rows)
-
-    if not base_df.empty and sources:
-        flat_sources_df = pd.json_normalize(sources)
-        
-
-        combined_df = pd.concat([base_df, flat_sources_df], axis=1)
-        # Eltávolítjuk a duplikált oszlopokat 
-        combined_df = combined_df.loc[:, ~combined_df.columns.duplicated()]
-        return normalize_logs_df(combined_df)
-
     return normalize_logs_df(base_df)
 
 
+# ── Normalizálás ─────────────────────────────────────────────────────────────
 
 def normalize_logs_df(df: pd.DataFrame) -> pd.DataFrame:
+    _EMPTY_COLS = [
+        "dt", "@timestamp", "log.msg", "payload", "actor", "request_id",
+        "dir", "kind", "status", "method", "path", "_source",
+    ]
     if df.empty:
-        return pd.DataFrame(
-            columns=[
-                "dt",
-                "@timestamp",
-                "log.msg",
-                "payload",
-                "actor",
-                "request_id",
-                "dir",
-                "kind",
-                "status",
-                "method",
-                "path",
-                "_source",
-            ]
-        )
+        return pd.DataFrame(columns=_EMPTY_COLS)
 
     out = df.copy()
-    for col, default in [("_source", {}), ("payload", ""), ("actor", ""), ("request_id", "")]:
+    for col, default in [
+        ("_source",    {}),
+        ("payload",    ""),
+        ("actor",      ""),
+        ("request_id", ""),
+    ]:
         if col not in out.columns:
-            out[col] = [default if default == {} else default for _ in range(len(out))]
+            out[col] = default
 
+    # Timestamp parse + rendezés
     out["dt"] = out["@timestamp"].apply(parse_timestamp)
     out = out.sort_values("dt", ascending=False).reset_index(drop=True)
 
-    dirs, kinds, statuses, methods, paths = [], [], [], [], []
-    for msg in out["log.msg"].astype(str):
-        m = REST_PATTERN.search(msg.strip())
-        if m:
-            dirs.append(m.group("dir"))
-            kinds.append(m.group("kind"))
-            statuses.append(int(m.group("status")) if m.group("status") else None)
-            methods.append(m.group("method"))
-            paths.append(m.group("path"))
-        else:
-            dirs.append(None)
-            kinds.append(None)
-            statuses.append(None)
-            methods.append(None)
-            paths.append(None)
+    # REST mező kinyerés vektorizáltan
+    msgs = out["log.msg"].astype(str)
+    matched = msgs.str.strip().apply(lambda m: REST_PATTERN.search(m))
 
-    out["dir"] = dirs
-    out["kind"] = kinds
-    out["status"] = statuses
-    out["method"] = methods
-    out["path"] = paths
+    out["dir"]    = matched.apply(lambda m: m.group("dir")    if m else None)
+    out["kind"]   = matched.apply(lambda m: m.group("kind")   if m else None)
+    out["method"] = matched.apply(lambda m: m.group("method") if m else None)
+    out["path"]   = matched.apply(lambda m: m.group("path")   if m else None)
+    out["status"] = matched.apply(
+        lambda m: int(m.group("status")) if m and m.group("status") else None
+    )
+
+    # ── Duplikált sorok eltávolítása ─────────────────────────────────────────
+    # Prioritás: _id → (timestamp + actor + log.msg) fingerprint
+    if "_id" in out.columns:
+        before = len(out)
+        out = out.drop_duplicates(subset=["_id"], keep="first")
+        dropped = before - len(out)
+        if dropped:
+            print(f"[normalize] {dropped} duplikált sor eltávolítva (_id alapján)")
+    else:
+        fp_cols = [c for c in ("@timestamp", "actor", "log.msg") if c in out.columns]
+        if fp_cols:
+            before = len(out)
+            out = out.drop_duplicates(subset=fp_cols, keep="first")
+            dropped = before - len(out)
+            if dropped:
+                print(f"[normalize] {dropped} duplikált sor eltávolítva (fingerprint alapján)")
+
+    # ── Értelmetlen sorok kiszűrése (üres msg + nincs payload) ──────────────
+    has_msg     = out["log.msg"].str.strip().ne("")
+    has_payload = out["payload"].str.strip().ne("") if "payload" in out.columns else pd.Series(True, index=out.index)
+    out = out[has_msg | has_payload].reset_index(drop=True)
+
     return out
 
+
+# ── Hibadetektálás ───────────────────────────────────────────────────────────
 
 def _is_real_error(row: pd.Series) -> bool:
     status = row.get("status")
@@ -454,7 +498,7 @@ def _is_real_error(row: pd.Series) -> bool:
     if pd.notna(status) and 200 <= int(status) < 300:
         return False
 
-    msg = str(row.get("log.msg") or "")
+    msg     = str(row.get("log.msg") or "")
     payload = str(row.get("payload") or "")
     if re.search(r'"severity"\s*:\s*"ERROR"', payload, re.IGNORECASE):
         return True
@@ -471,7 +515,11 @@ def _format_log_with_payload(r: pd.Series) -> str:
     return line
 
 
-def find_error_cases(df: pd.DataFrame, lookback_rows: int = 6, lookahead_rows: int = 1) -> list[ErrorCase]:
+def find_error_cases(
+    df: pd.DataFrame,
+    lookback_rows: int = 6,
+    lookahead_rows: int = 1,
+) -> list[ErrorCase]:
     if df.empty:
         return []
 
@@ -484,23 +532,23 @@ def find_error_cases(df: pd.DataFrame, lookback_rows: int = 6, lookahead_rows: i
     cases: list[ErrorCase] = []
     consumed_indices: set[int] = set()
 
-    # Legfrissebb logtól indulunk visszafelé az időben
     for idx in range(len(work_df) - 1, -1, -1):
         row = work_df.iloc[idx]
         if idx in consumed_indices or not _is_real_error(row):
             continue
 
-        msg = str(row["log.msg"])
+        msg    = str(row["log.msg"])
         method = row.get("method")
-        path = row.get("path")
+        path   = row.get("path")
         status = int(row["status"]) if pd.notna(row.get("status")) else None
 
+        # Azonos path + status csoportosítás
         group_indices = [idx]
         for offset in (-1, 1):
             j = idx + offset
             if 0 <= j < len(work_df) and j not in consumed_indices:
-                cand = work_df.iloc[j]
-                cand_kind = str(cand.get("kind") or "")
+                cand      = work_df.iloc[j]
+                cand_kind = str(cand.get("kind") or "").upper()
                 if (
                     "RESPONSE" in cand_kind
                     and cand.get("path") == path
@@ -512,30 +560,32 @@ def find_error_cases(df: pd.DataFrame, lookback_rows: int = 6, lookahead_rows: i
         for gi in group_indices:
             consumed_indices.add(gi)
 
+        # Request összegyűjtés
         req_blocks: list[str] = []
         search_start = max(0, group_indices[0] - lookback_rows)
         for j in range(group_indices[0] - 1, search_start - 1, -1):
-            r = work_df.iloc[j]
-            r_kind = str(r.get("kind") or "")
+            r      = work_df.iloc[j]
+            r_kind = str(r.get("kind") or "").upper()
             if "REQUEST" in r_kind and "BODY" in r_kind and (not path or r.get("path") == path):
                 req_blocks.insert(0, _format_log_with_payload(r))
-                if len(req_blocks) >= 1:
-                    break
+                break
 
         if not req_blocks:
             for j in range(group_indices[0] - 1, search_start - 1, -1):
-                r = work_df.iloc[j]
-                r_kind = str(r.get("kind") or "")
+                r      = work_df.iloc[j]
+                r_kind = str(r.get("kind") or "").upper()
                 if "REQUEST" in r_kind and (not path or r.get("path") == path):
                     req_blocks.insert(0, _format_log_with_payload(r))
                     break
 
-        resp_blocks: list[str] = []
-        raw_sources: list[dict[str, Any]] = []
-        payload_snippets: list[str] = []
+        # Response + raw_sources összegyűjtés
+        resp_blocks:     list[str]            = []
+        raw_sources:     list[dict[str, Any]] = []
+        payload_snippets: list[str]           = []
+
         for gi in group_indices:
-            r = work_df.iloc[gi]
-            r_kind = str(r.get("kind") or "")
+            r      = work_df.iloc[gi]
+            r_kind = str(r.get("kind") or "").upper()
             if "RESPONSE" in r_kind and "BODY" in r_kind:
                 resp_blocks.append(_format_log_with_payload(r))
                 p = str(r.get("payload") or "").strip()
@@ -553,14 +603,15 @@ def find_error_cases(df: pd.DataFrame, lookback_rows: int = 6, lookahead_rows: i
                 if isinstance(src, dict) and src:
                     raw_sources.append(src)
 
+        # Kontextus sorok
         ctx_start = max(0, group_indices[0] - 1)
-        ctx_end = min(len(work_df), group_indices[-1] + lookahead_rows + 1)
+        ctx_end   = min(len(work_df), group_indices[-1] + lookahead_rows + 1)
         ctx_lines = [
             f"{r['@timestamp']} | {r['log.msg']}"
             for _, r in work_df.iloc[ctx_start:ctx_end].iterrows()
         ]
 
-        actor = str(row.get("actor") or "").strip()
+        actor        = str(row.get("actor") or "").strip()
         endpoint_str = f"{method or ''} {path or ''}".strip()
         who = " — ".join([p for p in [endpoint_str, actor] if p]) or "Ismeretlen forrás"
 
@@ -588,33 +639,42 @@ def find_error_cases(df: pd.DataFrame, lookback_rows: int = 6, lookahead_rows: i
     return cases
 
 
+# ── REST hívás segédek ───────────────────────────────────────────────────────
+
 def extract_rest_calls(df: pd.DataFrame) -> list[dict[str, Any]]:
     if df.empty:
         return []
     calls = df[df["method"].notna()].copy()
-    return calls[["@timestamp", "actor", "dir", "kind", "status", "method", "path", "log.msg", "payload"]].to_dict(orient="records")
+    return calls[
+        ["@timestamp", "actor", "dir", "kind", "status", "method", "path", "log.msg", "payload"]
+    ].to_dict(orient="records")
 
-def find_rest_call_pair(df: pd.DataFrame, selected_index: Any) -> dict[str, pd.Series | None] | None:
+
+def find_rest_call_pair(
+    df: pd.DataFrame,
+    selected_index: Any,
+) -> dict[str, pd.Series | None] | None:
     """Párosítja a kijelölt REST sort a hozzá legközelebbi ellentétes irányú sorral."""
     if df.empty or selected_index not in df.index:
         return None
 
     selected = df.loc[selected_index]
-    method = selected.get("method")
-    path = selected.get("path")
+    method   = selected.get("method")
+    path     = selected.get("path")
     if pd.isna(method) or pd.isna(path) or not method or not path:
         return None
 
-    kind = str(selected.get("kind") or "").upper()
+    kind      = str(selected.get("kind") or "").upper()
     direction = str(selected.get("dir") or "")
+
     if "REQUEST" in kind or direction == "-->":
-        selected_side = "request"
+        selected_side    = "request"
         counterpart_kind = "RESPONSE"
-        time_relation = "after"
+        time_relation    = "after"
     elif "RESPONSE" in kind or direction == "<--":
-        selected_side = "response"
+        selected_side    = "response"
         counterpart_kind = "REQUEST"
-        time_relation = "before"
+        time_relation    = "before"
     else:
         return None
 
@@ -634,7 +694,7 @@ def find_rest_call_pair(df: pd.DataFrame, selected_index: Any) -> dict[str, pd.S
             return None
 
     candidates["_pair_dt"] = candidates["dt"].apply(
-        lambda value: value if isinstance(value, datetime) else parse_timestamp(value)
+        lambda v: v if isinstance(v, datetime) else parse_timestamp(v)
     )
     if time_relation == "after":
         candidates = candidates[candidates["_pair_dt"] >= selected_dt]
@@ -644,17 +704,19 @@ def find_rest_call_pair(df: pd.DataFrame, selected_index: Any) -> dict[str, pd.S
         return None
 
     candidates["_pair_distance"] = candidates["_pair_dt"].apply(
-        lambda value: abs((value - selected_dt).total_seconds())
+        lambda v: abs((v - selected_dt).total_seconds())
     )
-    candidates["_pair_body"] = candidates["kind"].fillna("").astype(str).str.upper().str.contains("BODY")
+    candidates["_pair_body"] = (
+        candidates["kind"].fillna("").astype(str).str.upper().str.contains("BODY")
+    )
     candidates = candidates.sort_values(
         ["_pair_distance", "_pair_body"], ascending=[True, False]
     )
     counterpart_dt = candidates.iloc[0]["_pair_dt"]
 
     def prefer_body(reference_row: pd.Series, side_token: str) -> pd.Series:
-        reference_dt = reference_row.get("dt")
-        if not isinstance(reference_dt, datetime):
+        ref_dt = reference_row.get("dt")
+        if not isinstance(ref_dt, datetime):
             return reference_row
         same_side = df[
             (df["method"] == method)
@@ -665,13 +727,13 @@ def find_rest_call_pair(df: pd.DataFrame, selected_index: Any) -> dict[str, pd.S
         if same_side.empty:
             return reference_row
         same_side["_body_distance"] = same_side["dt"].apply(
-            lambda value: abs((value - reference_dt).total_seconds())
-            if isinstance(value, datetime) else float("inf")
+            lambda v: abs((v - ref_dt).total_seconds())
+            if isinstance(v, datetime) else float("inf")
         )
-        nearby_body = same_side[same_side["_body_distance"] <= 2.0]
-        if nearby_body.empty:
+        nearby = same_side[same_side["_body_distance"] <= 2.0]
+        if nearby.empty:
             return reference_row
-        return nearby_body.sort_values("_body_distance").iloc[0].drop(
+        return nearby.sort_values("_body_distance").iloc[0].drop(
             labels=["_body_distance"], errors="ignore"
         )
 
@@ -680,10 +742,10 @@ def find_rest_call_pair(df: pd.DataFrame, selected_index: Any) -> dict[str, pd.S
     )
     if selected_side == "request":
         return {
-            "request": prefer_body(selected, "REQUEST"),
+            "request":  prefer_body(selected, "REQUEST"),
             "response": prefer_body(counterpart, "RESPONSE"),
         }
     return {
-        "request": prefer_body(counterpart, "REQUEST"),
+        "request":  prefer_body(counterpart, "REQUEST"),
         "response": prefer_body(selected, "RESPONSE"),
     }
