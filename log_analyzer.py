@@ -385,6 +385,17 @@ def fetch_logs_from_dashboards(
         if not isinstance(src, dict):
             src = {}
 
+        # A 10 jegyű Quote ID-ket önálló azonosítóként kezeljük. A phrase
+        # keresés a hyphenekkel tagolt Agreement ID-k végződésére is illeszkedhet.
+        query_id = correlation_id.strip()
+        if re.fullmatch(r"\d{10}", query_id):
+            exact_id = re.compile(
+                rf"(?<![A-Za-z0-9-]){re.escape(query_id)}(?![A-Za-z0-9-])"
+            )
+            source_text = json.dumps(src, ensure_ascii=False, default=str)
+            if not exact_id.search(source_text):
+                continue
+
         ts_raw = get_nested(src, "time") or get_nested(src, "@timestamp") or ""
         msg = (
             get_nested(src, "log.msg")

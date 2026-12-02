@@ -1,0 +1,9 @@
+﻿services:
+  opensearch-dashboard:
+    build: .
+    container_name: opensearch-dashboard
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8501:8501"

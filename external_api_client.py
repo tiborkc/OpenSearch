@@ -78,10 +78,10 @@ QUOTE_PATH_RE = re.compile(
 #   /agreements/{uuid}
 #   /agreements/internal/v2/agreements/{uuid}
 AGREEMENT_PATH_RE = re.compile(
-    r"/agreements/(?:internal/v\d+/agreements/)?([0-9a-fA-F-]{8,36})(?:[/?#]|$)"
+    r"/agreements/(?:internal/v\d+/agreements/)?((?:AA-\d{2}-\d{4}-\d{10})|(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}))(?:[/?#]|$)"
 )
 
-EXTERNAL_ORDER_ID_RE = re.compile(r"\b\d{6}-E\d+\b")
+EXTERNAL_ORDER_ID_RE = re.compile(r"\b\d{6}-E\d{8,9}\b")
 
 
 # ── Segédfüggvények ──────────────────────────────────────────────────────────
@@ -152,7 +152,7 @@ def extract_entity_ids_from_df(df: pd.DataFrame) -> ExtractedIds:
         for m in QUOTE_PATH_RE.finditer(combined_text):
             _add_unique(m.group(1), result.quote_ids, seen_quote)
 
-        # 3. Agreement ID – UUID formátumra szűrve, /actions és egyéb szegmensek kizárva
+        # 3. Agreement ID – UUID és AA-... formátum, /actions és egyéb szegmensek kizárva
         for m in AGREEMENT_PATH_RE.finditer(combined_text):
             _add_unique(m.group(1), result.agreement_ids, seen_agr)
 

@@ -622,6 +622,7 @@ if not st.session_state["url_state_restored"]:
 
     st.session_state["url_state_restored"] = True
 
+
 def extract_product_ids_from_order_response(body_text: str) -> list[str]:
     """Kiszedi az orderItems[*].instanceItems[*].product.id értékeket az order GET válaszából."""
     seen: set[str] = set()
@@ -632,7 +633,8 @@ def extract_product_ids_from_order_response(body_text: str) -> list[str]:
     except Exception:
         return result
 
-    order_items = data if isinstance(data, list) else data.get("orderItems", [])
+    order_items = data if isinstance(
+        data, list) else data.get("orderItems", [])
     if not isinstance(order_items, list):
         return result
 
@@ -645,6 +647,41 @@ def extract_product_ids_from_order_response(body_text: str) -> list[str]:
                 result.append(pid)
 
     return result
+
+
+def _payload_has_quote_reference(raw_payload: Any, quote_id: str) -> bool:
+    """True only when payload data explicitly identifies the requested quote."""
+    if isinstance(raw_payload, str):
+        try:
+            payload_obj = json.loads(raw_payload)
+        except (TypeError, ValueError):
+            return False
+    else:
+        payload_obj = raw_payload
+
+    quote_id = str(quote_id).strip()
+    if not quote_id:
+        return False
+
+    def walk(node: Any, in_quote_ref: bool = False) -> bool:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                normalized_key = re.sub(r"[^a-z0-9]", "", str(key).lower())
+                quote_context = in_quote_ref or normalized_key.startswith("quote")
+                if normalized_key in {"quoteid", "quoteidentifier"}:
+                    if str(value).strip() == quote_id:
+                        return True
+                if quote_context and normalized_key in {"id", "identifier", "value", "href"}:
+                    value_text = str(value).strip()
+                    if value_text == quote_id or value_text.rstrip("/").endswith("/" + quote_id):
+                        return True
+                if walk(value, quote_context):
+                    return True
+        elif isinstance(node, list):
+            return any(walk(item, in_quote_ref) for item in node)
+        return False
+
+    return walk(payload_obj)
 
 
 # SIDEBAR
@@ -916,21 +953,30 @@ with st.sidebar:
     )
 
     if run_btn:
+        # Az előző lekérdezéshez tartozó eredmények azonnali törlése
+        st.session_state["logs_df"] = None
+        st.session_state["last_queried_range"] = None
+        st.session_state["multi_tenant_logs"] = {}
+        st.session_state["multi_tenant_errors"] = {}
+        st.session_state["multi_tenant_corr_id"] = ""
+        st.session_state["last_order_api_result"] = {}
+        st.session_state.pop("pending_api_result", None)
+
         _refreshed_start, _refreshed_end = _refresh_time_window_to_now(
-            _now_utc_sec())
+            _now_utc_sec()
+        )
 
         st.query_params["restore"] = "1"
         st.query_params["env"] = chosen_env
         st.query_params["tenant"] = selected_tenant
         st.query_params["index"] = index_pattern or ""
-        st.query_params["id"] = correlation_id
+        st.query_params["id"] = correlation_id.strip()
         st.query_params["start_date"] = _refreshed_start.date().isoformat()
         st.query_params["start_time"] = _refreshed_start.time().isoformat()
         st.query_params["end_date"] = _refreshed_end.date().isoformat()
         st.query_params["end_time"] = _refreshed_end.time().isoformat()
         st.query_params["size"] = str(size_limit)
         st.query_params["all_tenants"] = "1" if show_all_tenants else "0"
-
 
 # LEKÉRDEZÉS
 
@@ -953,19 +999,20 @@ if run_btn or restore_search:
     _tenant = (selected_tenant or "").strip() if run_btn else _saved_tenant
     _base_url = base_url
 
-    if run_btn:
-        _start_utc, _end_utc = _refresh_time_window_to_now(_now_utc_sec())
-    else:
-        _start_utc = datetime.combine(
-            st.session_state["start_date_val"],
-            st.session_state["start_time_val"],
-            tzinfo=timezone.utc,
-        ).replace(microsecond=0)
-        _end_utc = datetime.combine(
-            st.session_state["end_date_val"],
-            st.session_state["end_time_val"],
-            tzinfo=timezone.utc,
-        ).replace(microsecond=0)
+    _start_utc = datetime.combine(
+        st.session_state["start_date_val"],
+        st.session_state["start_time_val"],
+        tzinfo=timezone.utc,
+    ).replace(microsecond=0)
+
+    _end_utc = datetime.combine(
+        st.session_state["end_date_val"],
+        st.session_state["end_time_val"],
+        tzinfo=timezone.utc,
+    ).replace(microsecond=0)
+
+    # Innen folytatódik a validáció és a lekérdezés...
+
 
     if not _corr_id:
         st.warning("Adj meg egy ID-t!")
@@ -993,11 +1040,9 @@ if run_btn or restore_search:
                 )
                 st.session_state["logs_df"] = df_result
                 st.session_state["last_order_api_result"] = {}
-                # Ha új correlation_id-ra kérdeztünk le, töröljük a régi multi-tenant cache-t
-                if st.session_state.get("multi_tenant_corr_id") != _corr_id:
-                    st.session_state["multi_tenant_logs"] = {}
-                    st.session_state["multi_tenant_errors"] = {}
-                    st.session_state["multi_tenant_corr_id"] = _corr_id
+                st.session_state["logs_df"] = df_result
+                st.session_state["multi_tenant_corr_id"] = _corr_id
+
 
                 st.session_state["last_queried_range"] = (
                     _start_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -1107,18 +1152,93 @@ if df is not None:
         if df.empty:
             st.info("Nincs megjeleníthető logsor a kiválasztott tenantban.")
         else:
-            # ── API gyorsgombok ──────────────────────────────────────────────
+            # ── API gyorsgombok ─────────────────
             extracted_ids = extract_entity_ids_from_df(df)
             current_corr_for_api = (
                 st.session_state.get("correlation_id_val", "")
                 or st.query_params.get("id", "")
             ).strip()
 
+            clean_cart_ids = extracted_ids.shopping_cart_ids
+            clean_quote_ids = extracted_ids.quote_ids
+            clean_agreement_ids = extracted_ids.agreement_ids
+            clean_order_ids = extracted_ids.order_ids
+
+            # Order ID keresésnél csak a pontosan kért Order gomb maradjon.
+            if re.fullmatch(r"\d{6}-E\d{8,9}", current_corr_for_api):
+                clean_order_ids = [
+                    order_id for order_id in extracted_ids.order_ids
+                    if order_id == current_corr_for_api
+                ]
+
+            # Ha konkrét Quote ID lekérdezés van folyamatban
+            elif current_corr_for_api and current_corr_for_api.isdigit():
+                # 1. Csak a lekérdezett Quote gombját jelenítsük meg
+                if current_corr_for_api in clean_quote_ids:
+                    clean_quote_ids = [current_corr_for_api]
+                else:
+                    clean_quote_ids = []
+
+                # 2. Rendelések (Order) szigorú szűrése
+                valid_orders = []
+                order_text_pattern = lambda order_id: re.compile(
+                    rf"(?<![A-Za-z0-9-]){re.escape(order_id)}(?![A-Za-z0-9-])"
+                )
+                for order_id in extracted_ids.order_ids:
+                    order_pattern = order_text_pattern(order_id)
+                    linked_in_payload = False
+                    for _, order_row in df.iterrows():
+                        msg_text = str(order_row.get("log.msg") or "")
+                        payload_value = order_row.get("payload")
+                        payload_text = str(payload_value or "")
+                        if not order_pattern.search(msg_text + "\n" + payload_text):
+                            continue
+                        if _payload_has_quote_reference(payload_value, current_corr_for_api):
+                            linked_in_payload = True
+                            break
+                    if linked_in_payload:
+                        valid_orders.append(order_id)
+                clean_order_ids = valid_orders
+
+                # 3. Kosarak (ShoppingCart) szűrése
+                valid_carts = []
+                for cart_id in extracted_ids.shopping_cart_ids:
+                    cart_pattern = rf"\b{re.escape(cart_id)}\b"
+                    quote_pattern = rf"\b{re.escape(current_corr_for_api)}\b"
+
+                    cart_rows = df[
+                        df["log.msg"].fillna("").str.contains(cart_pattern, regex=True, na=False) |
+                        df["payload"].fillna("").str.contains(
+                            cart_pattern, regex=True, na=False)
+                    ]
+                    if not cart_rows.empty:
+                        if cart_rows["log.msg"].fillna("").str.contains(quote_pattern, regex=True, na=False).any() or \
+                           cart_rows["payload"].fillna("").str.contains(quote_pattern, regex=True, na=False).any():
+                            valid_carts.append(cart_id)
+                clean_cart_ids = valid_carts
+
+                # 4. Szerződések (Agreement) szűrése
+                valid_agreements = []
+                for agr_id in extracted_ids.agreement_ids:
+                    agr_pattern = rf"\b{re.escape(agr_id)}\b"
+                    quote_pattern = rf"\b{re.escape(current_corr_for_api)}\b"
+
+                    agr_rows = df[
+                        df["log.msg"].fillna("").str.contains(agr_pattern, regex=True, na=False) |
+                        df["payload"].fillna("").str.contains(
+                            agr_pattern, regex=True, na=False)
+                    ]
+                    if not agr_rows.empty:
+                        if agr_rows["log.msg"].fillna("").str.contains(quote_pattern, regex=True, na=False).any() or \
+                           agr_rows["payload"].fillna("").str.contains(quote_pattern, regex=True, na=False).any():
+                            valid_agreements.append(agr_id)
+                clean_agreement_ids = valid_agreements
+
             entity_specs = [
-                ("ShoppingCart", "shopping_cart", extracted_ids.shopping_cart_ids),
-                ("Quote",        "quote",         extracted_ids.quote_ids),
-                ("Agreement",    "agreement",     extracted_ids.agreement_ids),
-                ("Order",        "order",         extracted_ids.order_ids),
+                ("ShoppingCart", "shopping_cart", clean_cart_ids),
+                ("Quote",        "quote",         clean_quote_ids),
+                ("Agreement",    "agreement",     clean_agreement_ids),
+                ("Order",        "order",         clean_order_ids),
             ]
 
             active_buttons: list[tuple[str, str, str]] = []
@@ -1133,11 +1253,10 @@ if df is not None:
 
             amdocs_buttons: list[tuple[str, str]] = [
                 (
-                    "Amdocs Skip" if len(
-                        extracted_ids.order_ids) == 1 else f"Amdocs Skip #{idx_id + 1}",
+                    "Amdocs Skip" if len(clean_order_ids) == 1 else f"Amdocs Skip #{idx_id + 1}",
                     ent_id,
                 )
-                for idx_id, ent_id in enumerate(extracted_ids.order_ids)
+                for idx_id, ent_id in enumerate(clean_order_ids)
             ]
 
             # Pending dialog kezelése rerun után
@@ -1145,13 +1264,14 @@ if df is not None:
                 pending = st.session_state.pop("pending_api_result")
                 _show_api_response_dialog(pending)
 
-
             # PI gombok az előző Order lekérdezés alapján
-            last_order_results: dict = st.session_state.get("last_order_api_result", {})
+            last_order_results: dict = st.session_state.get(
+                "last_order_api_result", {})
             pi_buttons: list[tuple[str, str]] = []
             for _order_id, _order_res in last_order_results.items():
                 if _order_res.get("ok"):
-                    product_ids = extract_product_ids_from_order_response(_order_res.get("body_text", ""))
+                    product_ids = extract_product_ids_from_order_response(
+                        _order_res.get("body_text", ""))
                     if product_ids:
                         pi_buttons.append(("PI Product", product_ids[0]))
                     break
@@ -1178,7 +1298,8 @@ if df is not None:
                                     corr_id=current_corr_for_api,
                                 )
                             if ent_type == "order":
-                                stored = dict(st.session_state.get("last_order_api_result", {}))
+                                stored = dict(st.session_state.get(
+                                    "last_order_api_result", {}))
                                 stored[ent_id] = api_res
                                 st.session_state["last_order_api_result"] = stored
                                 st.session_state["pending_api_result"] = api_res
@@ -1186,7 +1307,6 @@ if df is not None:
                             else:
                                 _show_api_response_dialog(api_res)
                     col_idx += 1
-
 
                 for i, (btn_text, ent_id) in enumerate(amdocs_buttons):
                     with btn_cols[col_idx]:
@@ -1994,8 +2114,9 @@ if df is not None:
             "multi_tenant_logs", {})
 
         primary_source_df = multi_map.get(primary_tenant_name)
-        if primary_source_df is None or len(primary_source_df) < (len(df) if df is not None else 0):
+        if primary_source_df is None:
             primary_source_df = df
+
 
         if primary_source_df is not None and not primary_source_df.empty:
             all_candidates.extend(

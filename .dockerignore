@@ -1,0 +1,6 @@
+﻿.env
+.git
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.pytest_tmp_logs.pkl
