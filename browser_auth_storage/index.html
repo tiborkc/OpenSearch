@@ -1,0 +1,56 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8"><style>html,body{margin:0;padding:0}</style></head>
+  <body>
+    <script>
+      const STORAGE_KEY = "opensearch_auth_v1";
+      let initialized = false;
+      let previousArgs = "";
+
+      function send(type, extra = {}) {
+        window.parent.postMessage({
+          isStreamlitMessage: true,
+          type,
+          ...extra
+        }, "*");
+      }
+
+      function handleRender(event) {
+        const message = event.data;
+        if (!message || message.type !== "streamlit:render") return;
+        const args = message.args || {};
+        const argsJson = JSON.stringify(args);
+
+        if (!initialized) {
+          initialized = true;
+          previousArgs = argsJson;
+          send("streamlit:componentReady", { apiVersion: 1 });
+          try {
+            const saved = sessionStorage.getItem(STORAGE_KEY);
+            if (saved) {
+              send("streamlit:setComponentValue", { value: JSON.parse(saved) });
+            } else {
+              send("streamlit:setComponentValue", { value: { restored: false } });
+            }
+          } catch (_) {
+            send("streamlit:setComponentValue", { value: { restored: false } });
+          }
+        } else if (argsJson !== previousArgs) {
+          previousArgs = argsJson;
+          try {
+            sessionStorage.setItem(STORAGE_KEY, JSON.stringify({
+              restored: true,
+              username: args.username || "",
+              password: args.password || "",
+              cookie: args.cookie || ""
+            }));
+          } catch (_) {}
+        }
+      }
+
+      window.addEventListener("message", handleRender);
+      send("streamlit:componentReady", { apiVersion: 1 });
+      send("streamlit:setFrameHeight", { height: 0 });
+    </script>
+  </body>
+</html>

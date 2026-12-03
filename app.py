@@ -24,6 +24,8 @@ from log_analyzer import (
     find_error_cases,
     find_rest_call_pair,
 )
+from auth_playwright import refresh_security_cookie_silently
+from browser_auth_storage import browser_auth_storage
 
 from external_api_client import (
     call_entity_get_api,
@@ -381,7 +383,7 @@ def _extract_ticket_candidates(df_source: pd.DataFrame, tenant_name: str, fallba
 
 # SESSION STATE INICIALIZÁLÁS
 now_init = _now_utc_sec()
-_env_cookie = os.getenv("OS_SECURITY_COOKIE", "").strip()
+_env_cookie = ""
 
 _defaults: dict = {
     "correlation_id_val": "",
@@ -405,6 +407,8 @@ _defaults: dict = {
     "last_selected_env": None,
     "url_state_restored": False,
     "session_cookie_value": _env_cookie,
+    "res_username_value": "",
+    "res_password_value": "",
     "multi_tenant_logs": {},
     "multi_tenant_errors": {},
     "multi_tenant_corr_id": "",
@@ -415,8 +419,49 @@ for _k, _v in _defaults.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
 
-if "cookie_input_widget" not in st.session_state or not st.session_state["cookie_input_widget"]:
-    st.session_state["cookie_input_widget"] = st.session_state["session_cookie_value"]
+if st.session_state.get("cookie_just_refreshed"):
+    st.session_state["auth_cookie_needs_display"] = True
+if st.session_state.pop("auth_cookie_needs_display", False):
+    st.session_state["cookie_input_widget"] = st.session_state.get("session_cookie_value", "")
+
+if (
+    "res_username_widget" in st.session_state
+    and "res_password_widget" in st.session_state
+    and (
+        (st.session_state.get("res_username_widget") or "").strip()
+        != st.session_state.get("res_username_value", "")
+        or st.session_state.get("res_password_widget")
+        != st.session_state.get("res_password_value", "")
+    )
+):
+    st.session_state["session_cookie_value"] = ""
+    st.session_state["cookie_input_widget"] = ""
+    st.session_state["tenants_dict"] = {}
+    st.session_state["tenants_loaded_for_cookie"] = None
+    st.session_state["last_fetched_tenant"] = None
+    st.session_state["res_username_value"] = (st.session_state.get("res_username_widget") or "").strip()
+    st.session_state["res_password_value"] = st.session_state.get("res_password_widget", "")
+
+_saved_browser_auth = browser_auth_storage(
+    username=st.session_state.get("res_username_widget", ""),
+    password=st.session_state.get("res_password_widget", ""),
+    cookie=st.session_state.get("cookie_input_widget", ""),
+)
+if (
+    not st.session_state.get("browser_auth_restored")
+    and isinstance(_saved_browser_auth, dict)
+    and _saved_browser_auth.get("restored")
+):
+    st.session_state["res_username_widget"] = _saved_browser_auth.get("username", "")
+    st.session_state["res_password_widget"] = _saved_browser_auth.get("password", "")
+    st.session_state["res_username_value"] = (_saved_browser_auth.get("username") or "").strip()
+    st.session_state["res_password_value"] = _saved_browser_auth.get("password", "")
+    st.session_state["cookie_input_widget"] = _saved_browser_auth.get("cookie", "")
+    st.session_state["session_cookie_value"] = _saved_browser_auth.get("cookie", "")
+    st.session_state["browser_auth_restored"] = True
+
+if "cookie_input_widget" not in st.session_state:
+    st.session_state["cookie_input_widget"] = ""
 
 
 @st.dialog("API lekérdezés eredménye", width="large")
@@ -592,7 +637,7 @@ if not st.session_state["url_state_restored"]:
         if "size" in _saved:
             try:
                 st.session_state["size_limit_val"] = max(
-                    10, min(5000, int(_saved["size"])))
+                    10, min(500, int(_saved["size"])))
             except ValueError:
                 pass
 
@@ -730,6 +775,28 @@ with st.sidebar:
     if st.session_state["last_selected_env"] is None:
         st.session_state["last_selected_env"] = chosen_env
 
+    st.markdown("**Bejelentkezés**")
+    res_username: str = st.text_input(
+        "RES user",
+        key="res_username_widget",
+    )
+    res_password: str = st.text_input(
+        "RES password",
+        key="res_password_widget",
+        type="password",
+    )
+    if (
+        res_username.strip() != st.session_state["res_username_value"]
+        or res_password != st.session_state["res_password_value"]
+    ):
+        st.session_state["session_cookie_value"] = ""
+        st.session_state["cookie_input_widget"] = ""
+        st.session_state["tenants_dict"] = {}
+        st.session_state["tenants_loaded_for_cookie"] = None
+        st.session_state["last_fetched_tenant"] = None
+    st.session_state["res_username_value"] = res_username.strip()
+    st.session_state["res_password_value"] = res_password
+
     session_cookie: str = st.text_input(
         "security_authentication",
         key="cookie_input_widget",
@@ -741,13 +808,12 @@ with st.sidebar:
 
     active_cookie: str = (
         st.session_state.get("session_cookie_value", "").strip()
-        or os.getenv("OS_SECURITY_COOKIE", "").strip()
         or ""
     )
 
     has_auth_source = bool(
         active_cookie
-        or (os.getenv("OS_LOGIN_USER", "").strip() and os.getenv("OS_LOGIN_PASS", "").strip())
+        or (st.session_state["res_username_value"] and st.session_state["res_password_value"])
     )
 
     auto_refresh_tenants = bool(
@@ -763,17 +829,22 @@ with st.sidebar:
         if manual_refresh or auto_refresh_tenants or needs_initial_tenant_load:
             try:
                 latest_cookie = (
-                    st.session_state.get("session_cookie_value")
-                    or os.getenv("OS_SECURITY_COOKIE")
-                    or active_cookie
+                    st.session_state.get("session_cookie_value") or active_cookie
                     or ""
                 ).strip()
                 with st.spinner("Betöltés..."):
+                    if not latest_cookie and st.session_state["res_username_value"] and st.session_state["res_password_value"]:
+                        latest_cookie = refresh_security_cookie_silently(
+                            base_url=base_url,
+                            username=st.session_state["res_username_value"],
+                            password=st.session_state["res_password_value"],
+                        )
+                        st.session_state["session_cookie_value"] = latest_cookie
+                        st.session_state["auth_cookie_needs_display"] = True
+                        st.session_state["auth_cookie_just_acquired"] = True
                     fetched_tenants = fetch_tenants(latest_cookie, base_url)
                     after_cookie = (
-                        st.session_state.get("session_cookie_value")
-                        or os.getenv("OS_SECURITY_COOKIE")
-                        or latest_cookie
+                        st.session_state.get("session_cookie_value") or latest_cookie
                         or ""
                     ).strip()
                     st.session_state["tenants_dict"] = fetched_tenants
@@ -786,6 +857,9 @@ with st.sidebar:
                             f"{len(fetched_tenants)} tenant betöltve ({enabled_count} aktív)")
             except Exception as exc:
                 st.error(f"Tenant lekérdezési hiba: {exc}")
+
+    if st.session_state.pop("auth_cookie_just_acquired", False):
+        st.rerun()
 
     tenants_dict: dict[str, bool] = st.session_state["tenants_dict"]
     saved_tenant: str = st.session_state.get("selected_tenant_val", "")
@@ -819,13 +893,24 @@ with st.sidebar:
             st.warning("Nincs találat a szűrőre.")
             selected_tenant = ""
     else:
-        selected_tenant = st.selectbox(
-            "Tenant",
-            options=["global"],
-            index=0,
-            key="selected_tenant_val",
-            help="A tenantok automatikusan frissülnek.",
-        )
+        pending_tenant = (st.session_state.get("selected_tenant_val") or "").strip()
+        if st.query_params.get("restore") == "1" and pending_tenant:
+            selected_tenant = pending_tenant
+            st.selectbox(
+                "Tenant",
+                options=[pending_tenant],
+                index=0,
+                key="tenant_pending_restore_widget",
+                disabled=True,
+            )
+        else:
+            selected_tenant = st.selectbox(
+                "Tenant",
+                options=["global"],
+                index=0,
+                key="selected_tenant_val",
+                help="A tenantok automatikusan frissülnek.",
+            )
         st.caption(
             "A tenantok automatikusan frissülnek, amint érvényes a belépés.")
 
@@ -844,7 +929,9 @@ with st.sidebar:
                 st.error(f"Index lekérdezési hiba: {exc}")
 
         index_options: list[str] = st.session_state.get("index_patterns") or []
-        saved_index: str = st.session_state.get("selected_index_val", "")
+        saved_index: str = st.session_state.get("selected_index_val") or ""
+        if not index_options and st.query_params.get("restore") == "1" and saved_index:
+            index_options = [saved_index]
         default_index = (
             index_options.index(saved_index)
             if saved_index in index_options
@@ -939,7 +1026,7 @@ with st.sidebar:
     size_limit: int = st.number_input(
         "Max találatok",
         min_value=10,
-        max_value=5000,
+        max_value=500,
         step=50,
         key="size_limit_val",
         disabled=is_sidebar_disabled,
@@ -980,9 +1067,9 @@ with st.sidebar:
 
 # LEKÉRDEZÉS
 
-_saved_corr_id: str = st.session_state.get("correlation_id_val", "").strip()
-_saved_index: str = st.session_state.get("selected_index_val", "").strip()
-_saved_tenant: str = st.session_state.get("selected_tenant_val", "").strip()
+_saved_corr_id: str = (st.session_state.get("correlation_id_val") or "").strip()
+_saved_index: str = (st.session_state.get("selected_index_val") or "").strip()
+_saved_tenant: str = (st.session_state.get("selected_tenant_val") or "").strip()
 
 restore_search = (
     st.query_params.get("restore") == "1"
@@ -990,7 +1077,7 @@ restore_search = (
     and bool(_saved_corr_id)
     and bool(_saved_index)
     and bool(_saved_tenant)
-    and bool(active_cookie or os.getenv("OS_LOGIN_USER", "").strip())
+    and bool(active_cookie or (st.session_state.get("res_username_value") and st.session_state.get("res_password_value")))
 )
 
 if run_btn or restore_search:
@@ -1024,7 +1111,6 @@ if run_btn or restore_search:
         try:
             cookie_before: str = (
                 st.session_state.get("session_cookie_value", "").strip()
-                or os.getenv("OS_SECURITY_COOKIE", "").strip()
                 or ""
             )
             with st.spinner("Logok betöltése..."):
@@ -1052,7 +1138,6 @@ if run_btn or restore_search:
 
             cookie_after: str = (
                 st.session_state.get("session_cookie_value", "").strip()
-                or os.getenv("OS_SECURITY_COOKIE", "").strip()
                 or ""
             )
             if st.session_state.get("cookie_just_refreshed") or cookie_after != cookie_before:
@@ -1696,7 +1781,6 @@ if df is not None:
                 ).strip()
                 current_cookie = (
                     st.session_state.get("session_cookie_value", "")
-                    or os.getenv("OS_SECURITY_COOKIE", "")
                 ).strip()
 
                 run_env = os.environ.copy()
@@ -1745,7 +1829,7 @@ if df is not None:
             st.session_state.get("correlation_id_val", "")
             or st.query_params.get("id", "")
         ).strip()
-        current_index = st.session_state.get("selected_index_val", "").strip()
+        current_index = (st.session_state.get("selected_index_val") or "").strip()
 
         st.markdown(
             "Keresés az **összes aktív tenanton**"

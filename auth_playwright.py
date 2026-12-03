@@ -1,57 +1,29 @@
 from __future__ import annotations
 
-import os
-import re
 import time
-from pathlib import Path
 from urllib.parse import urlparse
 
 from playwright.sync_api import sync_playwright
 
 
-def upsert_env_value(env_path: Path, key: str, value: str) -> None:
-    lines: list[str] = []
-    if env_path.exists():
-        lines = env_path.read_text(encoding="utf-8").splitlines()
-
-    pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
-    new_line = f"{key}={value}"
-    replaced = False
-
-    updated_lines: list[str] = []
-    for line in lines:
-        if pattern.match(line):
-            updated_lines.append(new_line)
-            replaced = True
-        else:
-            updated_lines.append(line)
-
-    if not replaced:
-        updated_lines.append(new_line)
-
-    env_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
-
-
 def refresh_security_cookie_silently(
     base_url: str,
-    env_path: Path | None = None,
     username: str | None = None,
     password: str | None = None,
     timeout_seconds: int = 60,
     ignore_https_errors: bool = True,
 ) -> str:
-    """Háttérben (headless) bejelentkezik, kiszedi a security_authentication cookie-t, és menti a .env-be."""
+    """Háttérben belép a megadott RES adatokkal, és visszaadja a security cookie-t."""
     target_url = base_url.strip().rstrip("/")
     if not target_url:
         raise ValueError("Hiányzik a Dashboards URL.")
 
-    resolved_env = env_path or (Path(__file__).resolve().parent / ".env")
-    user_val = (username if username is not None else os.getenv("OS_LOGIN_USER", "")).strip()
-    pass_val = (password if password is not None else os.getenv("OS_LOGIN_PASS", "")).strip()
+    user_val = (username or "").strip()
+    pass_val = (password or "").strip()
 
     if not user_val or not pass_val:
         raise RuntimeError(
-            "Automatikus 401-es frissítéshez add meg az OS_LOGIN_USER és OS_LOGIN_PASS értékeket a .env fájlban!"
+            "Automatikus belépéshez add meg a RES usert és passwordöt a felületen!"
         )
 
     host_domain = urlparse(target_url).hostname or ""
@@ -99,6 +71,4 @@ def refresh_security_cookie_silently(
             f"{timeout_seconds} másodperc alatt nem sikerült megszerezni a 'security_authentication' cookie-t."
         )
 
-    upsert_env_value(resolved_env, "OS_SECURITY_COOKIE", cookie_value)
-    os.environ["OS_SECURITY_COOKIE"] = cookie_value
     return cookie_value

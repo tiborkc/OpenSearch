@@ -164,7 +164,7 @@ def _request_with_auto_reauth(
     **kwargs: Any,
 ) -> requests.Response:
     """Elküldi a kérést; 401/403 esetén háttérben frissíti a cookie-t és egyszer újrapróbálja."""
-    active_cookie = (os.getenv("OS_SECURITY_COOKIE") or session_cookie or "").strip()
+    active_cookie = (session_cookie or "").strip()
     req_headers = dict(headers)
     if active_cookie:
         req_headers["Cookie"] = f"security_authentication={active_cookie}"
@@ -174,7 +174,8 @@ def _request_with_auto_reauth(
     if resp.status_code in (401, 403):
         new_cookie = refresh_security_cookie_silently(
             base_url=base_url,
-            env_path=Path(__file__).resolve().parent / ".env",
+            username=st.session_state.get("res_username_value", ""),
+            password=st.session_state.get("res_password_value", ""),
         )
         try:
             st.session_state["session_cookie_value"] = new_cookie
