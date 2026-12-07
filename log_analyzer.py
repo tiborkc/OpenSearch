@@ -27,7 +27,7 @@ ERROR_WORD_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# ── Üres / zajos sorok kiszűréséhez ─────────────────────────────────────────
+#  Üres / zajos sorok kiszűréséhez 
 _NOISE_MSG_PATTERN = re.compile(
     r"^\s*(\{\}|\[\]|null|undefined|—+|-+|\.+)\s*$",
     re.IGNORECASE,
@@ -49,7 +49,7 @@ class ErrorCase:
     raw_sources: list[dict[str, Any]] = field(default_factory=list)
 
 
-# ── Segédfüggvények ──────────────────────────────────────────────────────────
+# Segédfüggvények
 
 def _format_utc_ms(dt: datetime) -> str:
     utc_dt = dt.astimezone(timezone.utc)
@@ -472,8 +472,15 @@ def normalize_logs_df(df: pd.DataFrame) -> pd.DataFrame:
     out["kind"]   = matched.apply(lambda m: m.group("kind")   if m else None)
     out["method"] = matched.apply(lambda m: m.group("method") if m else None)
     out["path"]   = matched.apply(lambda m: m.group("path")   if m else None)
-    out["status"] = matched.apply(
-        lambda m: int(m.group("status")) if m and m.group("status") else None
+    out["status"] = pd.Series(
+        [
+            int(match.group("status"))
+            if match and match.group("status")
+            else None
+            for match in matched
+        ],
+        index=out.index,
+        dtype=object,
     )
 
     # ── Duplikált sorok eltávolítása ─────────────────────────────────────────
@@ -761,3 +768,92 @@ def find_rest_call_pair(
         "request":  prefer_body(counterpart, "REQUEST"),
         "response": prefer_body(selected, "RESPONSE"),
     }
+
+# Teljesítmény-mérés
+
+def _parse_ts_safe(ts_val: Any) -> datetime | None:
+    """parse_timestamp wrapper, None-t ad vissza hiba esetén."""
+    try:
+        return parse_timestamp(ts_val)
+    except Exception:
+        return None
+
+
+def compute_call_durations(df: pd.DataFrame) -> list[dict[str, Any]]:
+    """
+    Minden REQUEST–RESPONSE párhoz kiszámítja az eltelt milliszekundumot.
+
+    A find_rest_call_pair logikájára épít, így pontosan ugyanazt a párosítást
+    használja, mint a Tab 2 sorkijelölős nézete.
+
+    Visszatér:
+        list[dict] – időrendbe rendezve, mezők:
+            timestamp   : str   – request @timestamp
+            method      : str
+            path        : str
+            actor       : str
+            status      : str   – HTTP státusz (response-ból)
+            duration_ms : float | None
+            is_error    : bool  – státusz >= 400
+    """
+    if df is None or df.empty:
+        return []
+
+    # Csak REQUEST oldalon indulunk – RESPONSE-nál is megtalálnánk ugyanazt a párt
+    req_mask = (
+        df["kind"].fillna("").astype(str).str.upper().str.contains("REQUEST")
+        & df["method"].notna()
+        & df["path"].notna()
+    )
+    request_rows = df[req_mask].copy()
+
+    results: list[dict[str, Any]] = []
+    visited: set[Any] = set()          # df.index értékek
+
+    for idx in request_rows.index:
+        if idx in visited:
+            continue
+
+        paired = find_rest_call_pair(df, idx)
+        if paired is None:
+            continue
+
+        req_row  = paired["request"]
+        resp_row = paired["response"]
+
+        # Mindkét oldalt megjelöljük, hogy ne dolgozzuk fel kétszer
+        for side in (req_row, resp_row):
+            if side is not None and hasattr(side, "name"):
+                visited.add(side.name)
+
+        req_dt  = _parse_ts_safe(req_row.get("@timestamp"))
+        resp_dt = _parse_ts_safe(resp_row.get("@timestamp")) if resp_row is not None else None
+
+        duration_ms: float | None = None
+        if req_dt and resp_dt and resp_dt >= req_dt:
+            duration_ms = (resp_dt - req_dt).total_seconds() * 1000
+
+        status_raw = str(
+            (resp_row.get("status") if resp_row is not None else None)
+            or req_row.get("status")
+            or ""
+        )
+        try:
+            is_error = int(float(status_raw)) >= 400
+        except (ValueError, TypeError):
+            is_error = False
+
+        results.append({
+            "timestamp":   str(req_row.get("@timestamp") or ""),
+            "method":      str(req_row.get("method") or ""),
+            "path":        str(req_row.get("path")   or ""),
+            "actor":       str(req_row.get("actor")  or ""),
+            "status":      status_raw,
+            "duration_ms": duration_ms,
+            "is_error":    is_error,
+        })
+
+    # Időrendbe rendezés a request timestamp alapján
+    results.sort(key=lambda x: x["timestamp"])
+    return results
+

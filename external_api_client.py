@@ -61,10 +61,7 @@ API_CONFIG_BY_ENV: dict[str, dict[str, Any]] = {
         },
     },
 }
-# ── Regex minták ─────────────────────────────────────────────────────────────
-#
-# UUID formátum: 8-36 hex karakter és kötőjelek  →  nem nyel le path-szegmenseket
-# A (?:[/?#]|$) biztosítja, hogy az ID után csak határoló vagy string-vége jöhet.
+
 
 CART_PATH_RE = re.compile(
     r"/shoppingCarts/([0-9a-fA-F-]{8,36})(?:[/?#]|$)"
@@ -74,9 +71,7 @@ QUOTE_PATH_RE = re.compile(
     r"/quotes/([0-9a-zA-Z_-]{4,64})(?:[/?#]|$)"
 )
 
-# Illeszkedik:
-#   /agreements/{uuid}
-#   /agreements/internal/v2/agreements/{uuid}
+
 AGREEMENT_PATH_RE = re.compile(
     r"/agreements/(?:internal/v\d+/agreements/)?((?:AA-\d{2}-\d{4}-\d{10})|(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}))(?:[/?#]|$)"
 )
@@ -116,7 +111,7 @@ def _collect_strings_from_obj(obj: Any, out: list[str]) -> None:
             _collect_strings_from_obj(item, out)
 
 
-# ── ID kinyerés ──────────────────────────────────────────────────────────────
+# ID kinyerés
 
 def extract_entity_ids_from_df(df: pd.DataFrame) -> ExtractedIds:
     """Kigyűjti a logokból a shoppingCart, quote, agreement és order ID-kat."""
@@ -136,23 +131,19 @@ def extract_entity_ids_from_df(df: pd.DataFrame) -> ExtractedIds:
             target.append(cleaned)
 
     for _, row in df.iterrows():
-        msg        = str(row.get("log.msg") or "")
-        path       = str(row.get("path") or "")
+        msg = str(row.get("log.msg") or "")
+        path = str(row.get("path") or "")
         payload_raw = row.get("payload")
-        src_raw    = row.get("_source")
+        src_raw = row.get("_source")
 
-        # Path + log.msg összefűzve a regex kereséshez
         combined_text = f"{path} {msg}"
 
-        # 1. ShoppingCart ID
         for m in CART_PATH_RE.finditer(combined_text):
             _add_unique(m.group(1), result.shopping_cart_ids, seen_cart)
 
-        # 2. Quote ID
         for m in QUOTE_PATH_RE.finditer(combined_text):
             _add_unique(m.group(1), result.quote_ids, seen_quote)
 
-        # 3. Agreement ID – UUID és AA-... formátum, /actions és egyéb szegmensek kizárva
         for m in AGREEMENT_PATH_RE.finditer(combined_text):
             _add_unique(m.group(1), result.agreement_ids, seen_agr)
 
@@ -170,19 +161,16 @@ def extract_entity_ids_from_df(df: pd.DataFrame) -> ExtractedIds:
             parsed_payload = _try_parse_json(nested_str)
 
         if parsed_payload is not None:
-            # ShoppingCart ID a payload body-ból
             if isinstance(parsed_payload, dict) and "/shoppingCarts/" in combined_text:
                 cart_id = parsed_payload.get("id")
                 if isinstance(cart_id, str) and cart_id.strip():
                     _add_unique(cart_id, result.shopping_cart_ids, seen_cart)
 
-            # Order externalId / orderId mezők
             order_candidates: list[str] = []
             _collect_strings_from_obj(parsed_payload, order_candidates)
             for cand in order_candidates:
                 _add_unique(cand, result.order_ids, seen_order)
 
-        # 5. Tartalék: külső rendelésszám regex a szövegben
         payload_str = (
             payload_raw
             if isinstance(payload_raw, str)
@@ -194,7 +182,7 @@ def extract_entity_ids_from_df(df: pd.DataFrame) -> ExtractedIds:
     return result
 
 
-# ── API hívás ────────────────────────────────────────────────────────────────
+# API hívás
 
 def _get_env_api_key(entity_type: str, env_name: str) -> str:
     env_prefix = "DEV1" if env_name == "Dev 1" else "DEV2"
@@ -214,13 +202,12 @@ def _get_env_api_key(entity_type: str, env_name: str) -> str:
     return ((env_cfg.get("api_keys") or {}).get(entity_type) or "").strip()
 
 
-
 def build_get_headers(
     entity_type: str,
     env_name: str,
     corr_id: str = "",
 ) -> dict[str, str]:
-    api_key  = _get_env_api_key(entity_type, env_name)
+    api_key = _get_env_api_key(entity_type, env_name)
     trace_id = (corr_id or "").strip() or "corr-opensearch-pro-max"
 
     headers: dict[str, str] = {
@@ -280,7 +267,6 @@ def build_get_headers(
     return headers
 
 
-
 def call_entity_get_api(
     entity_type: str,
     entity_id: str,
@@ -288,8 +274,9 @@ def call_entity_get_api(
     corr_id: str = "",
 ) -> dict[str, Any]:
     """Végrehajtja a kiválasztott entitás GET hívását az adott környezetre."""
-    env_cfg      = API_CONFIG_BY_ENV.get(env_name, API_CONFIG_BY_ENV["Dev 1"])
-    template_url = ((env_cfg.get("endpoints") or {}).get(entity_type) or "").strip()
+    env_cfg = API_CONFIG_BY_ENV.get(env_name, API_CONFIG_BY_ENV["Dev 1"])
+    template_url = ((env_cfg.get("endpoints") or {}
+                     ).get(entity_type) or "").strip()
 
     if not template_url:
         return {
@@ -303,16 +290,19 @@ def call_entity_get_api(
             "body_text":   "",
         }
 
-    url     = template_url.format(id=entity_id)
-    headers = build_get_headers(entity_type=entity_type, env_name=env_name, corr_id=corr_id)
-    verify  = bool(env_cfg.get("verify_ssl", False))
+    url = template_url.format(id=entity_id)
+    headers = build_get_headers(
+        entity_type=entity_type, env_name=env_name, corr_id=corr_id)
+    verify = bool(env_cfg.get("verify_ssl", False))
     timeout = int(env_cfg.get("timeout", 20))
 
     try:
-        resp     = requests.get(url, headers=headers, verify=verify, timeout=timeout)
+        resp = requests.get(url, headers=headers,
+                            verify=verify, timeout=timeout)
         raw_text = resp.text or ""
         try:
-            formatted_body = json.dumps(resp.json(), indent=2, ensure_ascii=False)
+            formatted_body = json.dumps(
+                resp.json(), indent=2, ensure_ascii=False)
         except Exception:
             formatted_body = raw_text
 
@@ -339,14 +329,16 @@ def call_entity_get_api(
             "body_text":   "",
         }
 
+
 def call_amdocs_skip_api(
     entity_id: str,
     env_name: str = "Dev 1",
     corr_id: str = "",
 ) -> dict[str, Any]:
     """PATCH hívás az Amdocs Skip végpontra a megadott external order ID-ra."""
-    env_cfg      = API_CONFIG_BY_ENV.get(env_name, API_CONFIG_BY_ENV["Dev 1"])
-    template_url = ((env_cfg.get("endpoints") or {}).get("amdocs_skip") or "").strip()
+    env_cfg = API_CONFIG_BY_ENV.get(env_name, API_CONFIG_BY_ENV["Dev 1"])
+    template_url = ((env_cfg.get("endpoints") or {}).get(
+        "amdocs_skip") or "").strip()
 
     if not template_url:
         return {
@@ -360,18 +352,21 @@ def call_amdocs_skip_api(
             "body_text":   "",
         }
 
-    url     = template_url.format(id=entity_id)
-    headers = build_get_headers(entity_type="amdocs_skip", env_name=env_name, corr_id=corr_id)
-    verify  = bool(env_cfg.get("verify_ssl", False))
+    url = template_url.format(id=entity_id)
+    headers = build_get_headers(
+        entity_type="amdocs_skip", env_name=env_name, corr_id=corr_id)
+    verify = bool(env_cfg.get("verify_ssl", False))
     timeout = int(env_cfg.get("timeout", 20))
 
     payload = {"state": "inProgress", "subState": "skip"}
 
     try:
-        resp     = requests.patch(url, headers=headers, json=payload, verify=verify, timeout=timeout)
+        resp = requests.patch(url, headers=headers,
+                              json=payload, verify=verify, timeout=timeout)
         raw_text = resp.text or ""
         try:
-            formatted_body = json.dumps(resp.json(), indent=2, ensure_ascii=False)
+            formatted_body = json.dumps(
+                resp.json(), indent=2, ensure_ascii=False)
         except Exception:
             formatted_body = raw_text
 
@@ -397,4 +392,3 @@ def call_amdocs_skip_api(
             "error":       str(exc),
             "body_text":   "",
         }
-
