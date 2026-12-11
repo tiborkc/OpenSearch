@@ -169,14 +169,15 @@ def extract_entity_ids_from_df(df: pd.DataFrame) -> ExtractedIds:
             order_candidates: list[str] = []
             _collect_strings_from_obj(parsed_payload, order_candidates)
             for cand in order_candidates:
-                _add_unique(cand, result.order_ids, seen_order)
+                if EXTERNAL_ORDER_ID_RE.fullmatch(cand):
+                    _add_unique(cand, result.order_ids, seen_order)
 
         payload_str = (
             payload_raw
             if isinstance(payload_raw, str)
             else json.dumps(payload_raw or "", ensure_ascii=False)
         )
-        for m in EXTERNAL_ORDER_ID_RE.finditer(f"{msg} {payload_str}"):
+        for m in EXTERNAL_ORDER_ID_RE.finditer(payload_str):
             _add_unique(m.group(0), result.order_ids, seen_order)
 
     return result

@@ -6,6 +6,15 @@
       const STORAGE_KEY = "opensearch_auth_v1";
       let initialized = false;
       let previousArgs = "";
+      let lastSentValue = null;
+
+      function getStorage() {
+        try {
+          return window.parent.sessionStorage;
+        } catch (_) {
+          return window.sessionStorage;
+        }
+      }
 
       function send(type, extra = {}) {
         window.parent.postMessage({
@@ -13,6 +22,10 @@
           type,
           ...extra
         }, "*");
+      }
+
+      function argsEqual(a, b) {
+        return JSON.stringify(a) === JSON.stringify(b);
       }
 
       function handleRender(event) {
@@ -24,27 +37,59 @@
         if (!initialized) {
           initialized = true;
           previousArgs = argsJson;
-          send("streamlit:componentReady", { apiVersion: 1 });
+
+          const storage = getStorage();
+          let saved = null;
           try {
-            const saved = sessionStorage.getItem(STORAGE_KEY);
-            if (saved) {
-              send("streamlit:setComponentValue", { value: JSON.parse(saved) });
-            } else {
+            saved = storage.getItem(STORAGE_KEY);
+          } catch(_) {}
+
+          if (saved) {
+            try {
+              const parsed = JSON.parse(saved);
+              // Csak akkor küldjük vissza, ha van valódi tartalom
+              if (parsed && (parsed.username || parsed.password || parsed.cookie)) {
+                lastSentValue = parsed;
+                send("streamlit:setComponentValue", { value: { ...parsed, restored: true } });
+              } else {
+                send("streamlit:setComponentValue", { value: { restored: false } });
+              }
+            } catch(_) {
               send("streamlit:setComponentValue", { value: { restored: false } });
             }
-          } catch (_) {
-            send("streamlit:setComponentValue", { value: { restored: false } });
-          }
-        } else if (argsJson !== previousArgs) {
-          previousArgs = argsJson;
-          try {
-            sessionStorage.setItem(STORAGE_KEY, JSON.stringify({
-              restored: true,
+          } else {
+            // Semmi nincs tárolva – küldjük az args-ból ha van
+            const initial = {
+              restored: false,
               username: args.username || "",
               password: args.password || "",
               cookie: args.cookie || ""
-            }));
-          } catch (_) {}
+            };
+            try {
+              storage.setItem(STORAGE_KEY, JSON.stringify({ ...initial, restored: true }));
+            } catch(_) {}
+            send("streamlit:setComponentValue", { value: initial });
+          }
+
+          send("streamlit:setFrameHeight", { height: 0 });
+          return;
+        }
+
+        // Már inicializálva – args változás esetén mentünk
+        if (argsJson !== previousArgs) {
+          previousArgs = argsJson;
+          const toSave = {
+            restored: true,
+            username: args.username || "",
+            password: args.password || "",
+            cookie: args.cookie || ""
+          };
+          // Csak akkor írunk, ha tényleg van mit menteni
+          if (toSave.username || toSave.password || toSave.cookie) {
+            try {
+              getStorage().setItem(STORAGE_KEY, JSON.stringify(toSave));
+            } catch(_) {}
+          }
         }
       }
 
